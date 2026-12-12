@@ -804,7 +804,7 @@ class Client(rebootpy.Client):
         except rebootpy.FriendshipRequestAlreadySent as e:
             self.debug_print_exception(e)
             text = self.l(
-                'error_friendships_request_already_sent',
+                'error_friendship_request_already_sent',
                 self.name(user)
             )
             self.send(
@@ -927,7 +927,7 @@ class Client(rebootpy.Client):
         except rebootpy.FriendshipRequestAlreadySent as e:
             self.debug_print_exception(e)
             text = self.l(
-                'error_friendships_request_already_sent',
+                'error_friendship_request_already_sent',
                 self.name(request)
             )
             self.send(
@@ -2707,6 +2707,13 @@ class Client(rebootpy.Client):
 
         await self.ready_init()
 
+        meta = self.party.me.meta
+        print(json.dumps(
+            meta.get_prop('Default:MpLoadout1_j'),
+            ensure_ascii=False,
+            indent=4
+        ))
+
     async def event_before_close(self) -> None:
         self._is_booting = False
         self.booted_at = None
@@ -3046,9 +3053,31 @@ class Client(rebootpy.Client):
         if self.party.me.leader and member.id == self.user.id:
             self.loop.create_task(self.init_party())
 
+        
         local = locals()
 
+        async def send_party_message(text):
+            content = text.lstrip()
+            prefixes = self.config['fortnite']['prefix'] or []
+
+            if prefixes:
+                for prefix in prefixes:
+                    if content.startswith(prefix):
+                        return
+            elif content:
+                command_name = content.split(maxsplit=1)[0]
+                if command_name in self.commands['commands']:
+                    return
+
+            await self.party.send(text)
+
         async def send_messages():
+            if member.id == self.user.id or self.is_bot(member.id):
+                return
+
+            if not any(not self.is_bot(m.id) for m in self.party.members):
+                return
+
             var = self.variables
             var.update(local)
             var.update({
@@ -3056,15 +3085,17 @@ class Client(rebootpy.Client):
                 'member_display_name': member.display_name,
                 'member_id': member.id
             })
+
             if self.config['fortnite']['join_message']:
                 text = self.eval_format(
                     '\n'.join(self.config['fortnite']['join_message']),
                     var
                 )
                 try:
-                    await self.party.send(text)
+                    await send_party_message(text)
                 except Exception as e:
                     self.print_exception(e)
+
             friend = self.get_friend(member.id)
             if friend is not None and self.config['fortnite']['join_message_whisper']:
                 text = self.eval_format(
@@ -3084,7 +3115,7 @@ class Client(rebootpy.Client):
                     var
                 )
                 try:
-                    await self.party.send(text)
+                    await send_party_message(text)
                     self.send(
                         self.l(
                             'random_message',
@@ -3094,6 +3125,7 @@ class Client(rebootpy.Client):
                     )
                 except Exception as e:
                     self.print_exception(e)
+
             if friend is not None and self.config['fortnite']['random_message_whisper']:
                 text = self.eval_format(
                     '\n'.join(
@@ -3114,6 +3146,7 @@ class Client(rebootpy.Client):
                     self.print_exception(e)
 
         self.loop.create_task(send_messages())
+
 
         async def add_members():
             for member in self.party.members:
@@ -3836,7 +3869,11 @@ class Client(rebootpy.Client):
                     return
                 self.select.pop(message.author.id, None)
                 variables = {**select['globals'], **select['variables'][num]}
-                await self.bot.aexec(select['exec'], variables)
+                result, stdout, stderr = await self.bot.aexec(select['exec'], variables)
+                if stdout:
+                    print(stdout, end='', flush=True)
+                if stderr:
+                    print(stderr, end='', flush=True)
                 return
             self.select.pop(message.author.id, None)
 
