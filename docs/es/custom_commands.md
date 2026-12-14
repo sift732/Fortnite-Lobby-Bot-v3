@@ -9,3 +9,4 @@
 |  Palabra (word)  |  Palabra que ejecutará este comando personalizado  |
 |  Permitir comandos (allow_for)  |  Tipos de usuarios que pueden ejecutar este comando personalizado  |
 |  Comandos (run)  |  Comandos que ejecutará este comando personalizado  |
+| | You can add a delay by including `await asyncio.sleep(number)`.
