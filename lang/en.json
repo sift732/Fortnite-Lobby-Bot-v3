@@ -150,7 +150,7 @@
         "party_member_chatban": "'{0}' chat banned",
         "party_member_chatban_reason": "'{0}' chat banned | Reason: '{1}'",
         "error_duplicate_friendship": "Already friend with '{0}'",
-        "error_friendships_request_already_sent": "Already sent friend request to '{0}'",
+        "error_friendship_request_already_sent": "Already sent friend request to '{0}'",
         "error_max_friendships_exceeded_send": "Couldn't send friend request to '{0}' because hit to friend count limit",
         "error_max_friendships_exceeded_accept": "Couldn't accept friend request from '{0}' because hit to friend count limit",
         "error_invitee_max_friendships_exceeded": "Couldn't accept friend request from '{0}' because '{0}' has hit to friend count limit",

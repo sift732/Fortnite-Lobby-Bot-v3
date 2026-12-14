@@ -804,7 +804,7 @@ class Client(rebootpy.Client):
         except rebootpy.FriendshipRequestAlreadySent as e:
             self.debug_print_exception(e)
             text = self.l(
-                'error_friendships_request_already_sent',
+                'error_friendship_request_already_sent',
                 self.name(user)
             )
             self.send(
@@ -927,7 +927,7 @@ class Client(rebootpy.Client):
         except rebootpy.FriendshipRequestAlreadySent as e:
             self.debug_print_exception(e)
             text = self.l(
-                'error_friendshis_request_already_sent',
+                'error_friendship_request_already_sent',
                 self.name(request)
             )
             self.send(
@@ -2708,11 +2708,11 @@ class Client(rebootpy.Client):
         await self.ready_init()
 
         meta = self.party.me.meta
-        print(json.dumps(
-            meta.get_prop('Default:MpLoadout1_j'),
-            ensure_ascii=False,
-            indent=4
-        ))
+#        print(json.dumps(
+#           meta.get_prop('Default:MpLoadout1_j'),
+#           ensure_ascii=False,
+#           indent=4
+#        ))
 
     async def event_before_close(self) -> None:
         self._is_booting = False

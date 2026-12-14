@@ -150,7 +150,7 @@
         "party_member_chatban": "'{0}' がチャットバン",
         "party_member_chatban_reason": "'{0}' がチャットバン | 理由: '{1}'",
         "error_duplicate_friendship": "既に '{0}' とフレンドです",
-        "error_friendships_request_already_sent": "既に '{0}' にフレンドリクエストを送信しています",
+        "error_friendship_request_already_sent": "既に '{0}' にフレンドリクエストを送信しています",
         "error_max_friendships_exceeded_send": "フレンド数の上限に達したため、'{0}' にフレンドリクエストを送信できません",
         "error_max_friendships_exceeded_accept": "フレンド数の上限に達したため、'{0}' からのフレンドリクエストを承諾できません",
         "error_invitee_max_friendships_exceeded": "'{0}' がフレンド数の上限に達したため、'{0}' からのフレンドリクエストを承諾できません",
