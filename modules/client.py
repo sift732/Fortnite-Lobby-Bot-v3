@@ -3619,7 +3619,7 @@ class Client(rebootpy.Client):
                     item,
                     asset=asset or '',
                     variants=self.variants(item, member),
-                    enlightenment=member.enlightenments,
+                    enlightenment=member.enlightenments[0] if member.enlightenments else None,
                     section=self.section(member),
                     do_point=False
                 )
@@ -3627,8 +3627,17 @@ class Client(rebootpy.Client):
     async def event_party_member_outfit_change(self, member: rebootpy.PartyMember, before: str, after: str) -> None:
         await self.party_member_asset_change(member, 'AthenaCharacter', before, after)
 
+    async def event_party_member_outfit_variants_change(self, member: rebootpy.PartyMember, before: list, after: list) -> None:
+        await self.party_member_asset_change(member, 'AthenaCharacter', member.outfit, member.outfit)
+
     async def event_party_member_backpack_change(self, member: rebootpy.PartyMember, before: str, after: str) -> None:
         await self.party_member_asset_change(member, 'AthenaBackpack', before, after)
+
+    async def event_party_member_backpack_variants_change(self, member: rebootpy.PartyMember, before: list, after: list) -> None:
+        await self.party_member_asset_change(member, 'AthenaBackpack', member.backpack, member.backpack)
+
+    async def event_party_member_pickaxe_variants_change(self, member: rebootpy.PartyMember, before: list, after: list) -> None:
+        await self.party_member_asset_change(member, 'AthenaPickaxe', member.pickaxe, member.pickaxe)
 
     async def event_party_member_pet_change(self, member: rebootpy.PartyMember, before: str, after: str) -> None:
         await self.party_member_asset_change(member, 'AthenaPetCarrier', before, after)

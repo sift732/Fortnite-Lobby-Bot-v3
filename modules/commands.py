@@ -662,7 +662,7 @@ async def set_config_for(keys: List[str], command: Command,
     await message.reply(
         client.l(
             'set_to',
-            client.bot.web.l(f'editor_{"_".join(keys)}'),
+            client.bot.web.l(f'editor_config_{"_".join(keys)}'),
             ', '.join([i['display_value'].get_text() for i in final])
         )
     )
@@ -706,7 +706,7 @@ async def set_config_operation(keys: List[str], command: Command,
     await message.reply(
         client.l(
             'set_to',
-            client.bot.web.l(f'editor_{"_".join(keys)}'),
+            client.bot.web.l(f'editor_config_{"_".join(keys)}'),
             ', '.join([i['display_value'].get_text() for i in final])
         )
     )
@@ -4254,6 +4254,7 @@ class DefaultCommands:
         usage='{name} [{client.l("cosmetic_types", **self.variables_without_self)}]'
     )
     async def set_style(command: Command, client: 'Client', message: MyMessage) -> None:
+        print('[set_style] コマンド処理開始', flush=True)
         if len(message.args) < 2:
             await client.show_help(command, message)
             return
@@ -4269,25 +4270,43 @@ class DefaultCommands:
         item = client.bot.convert_to_backend_type(key)
         asset = client.party.me.asset(item)
         styles = _get_cosmetic_styles(client, asset)
+        print(f'[set_style] 検出スタイル数: {len(styles)}', flush=True)
 
         async def set_style(style):
+            print(f'[set_style] 選択コールバック実行: {style.get("name")}', flush=True)
             attr = f'is_{client.bot.convert_backend_to_key(item)}_lock_for'
             if getattr(client, attr)(message.user_type):
                 await message.reply(
                     client.l('cosmetic_locked')
                 )
                 return
-            await client.party.me.change_asset(
-                item,
-                asset,
-                variants=_copy_style_variants(style)
-            )
+            variants = _copy_style_variants(style)
+            print('[set_style] 適用するvariants:', json.dumps(variants, ensure_ascii=False), flush=True)
+            try:
+                await client.party.me.change_asset(
+                    item,
+                    asset,
+                    variants=variants
+                )
+                print('[set_style] change_asset完了', flush=True)
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                raise
+            finally:
+                print('[set_style] 現在のメタデータ:', flush=True)
+                print(json.dumps(
+                    client.party.me.meta.get_prop('Default:MpLoadout1_j'),
+                    ensure_ascii=False,
+                    indent=4
+                ), flush=True)
 
         if len(styles) == 0:
             await message.reply(
                 client.l('no_style_change')
             )
         else:
+            print(f'[set_style] 番号選択待ちを登録: {message.author.id}', flush=True)
             client.select[message.author.id] = {
                 'exec': 'await set_style(style)',
                 'globals': {**globals(), **locals()},
@@ -4401,6 +4420,11 @@ class DefaultCommands:
             client.party.me.asset(item),
             variants=variants,
         )
+        print(json.dumps(
+            client.party.me.meta.get_prop('Default:MpLoadout1_j'),
+            ensure_ascii=False,
+            indent=4
+        ))
 
     @command(
         name='add_variant',

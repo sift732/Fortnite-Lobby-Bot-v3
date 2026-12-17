@@ -1036,7 +1036,8 @@ async def clients_viewer_client_ws(request: Request, ws: WebSocketConnection, nu
                 if party is None or not isinstance(data.get('content'), str):
                     continue
                 try:
-                    await client.send_party_chat(data['content'])
+                    await client.party.send(data['content'])
+                    client.dispatch_event('party_message_send', party, data['content'])
                 except Exception as e:
                     client.bot.debug_print_exception(e)
             elif event == 'accept_join_request':
