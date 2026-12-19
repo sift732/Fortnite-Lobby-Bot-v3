@@ -1,1889 +1,845 @@
 import asyncio
 import datetime
 import importlib
-import inspect
+import uuid
 import io
 import json
-from pathlib import Path
-import random
+import logging
+import os
+import platform
 import re
+import subprocess
 import sys
+import textwrap
+import traceback
+from contextlib import redirect_stderr, redirect_stdout
 from functools import partial
-from typing import (TYPE_CHECKING, Any, Awaitable, Callable, Dict, List,
-                    Optional, Tuple, Type, Union)
+from glob import glob
+from logging import WARNING, getLogger
+from typing import Any, Callable, List, Optional, Tuple, Union
 
-import jaconv
+import aiohttp
+from aioconsole import ainput
+from aiofiles import open as aopen
+from aiofiles.os import remove as aremove
+from tzlocal import get_localzone
 
-from .colors import blue, green, magenta, yellow, red
-from .commands import (Command, DummyMessage, DummyUser, FindUserMatchMethod,
-                       FindUserMode, MyMessage)
-from .cosmetics import Searcher
+from .auth import MyAdvancedAuth
+from .auto_updater import Updater
+from .client import Client, MyClientParty, MyClientPartyMember
+from .colors import cyan, green, yellow, red
+from .commands import Command, DefaultCommands, MyMessage, PartyPrivacy
+from .cosmetics import CaseInsensitiveDict, Searcher
 from .discord_client import DiscordClient
+from .encoder import MyJSONEncoder
+from .formatter import EvalFormatter
+from .http import HTTPClient
 from .localize import LocalizedText
-from .web import auth
+from .web import Web, WebMessage, WebUser
 from .webhook import WebhookClient
 
-if TYPE_CHECKING:
-    from .bot import Bot
+if (os.getenv('REPLIT_DB_URL') is not None
+        and os.getcwd().startswith('/home/runner')
+        and sys.platform == 'linux'):
+    from replit import db
+else:
+    db = None
 
 discord = importlib.import_module('nextcord')
 rebootpy = importlib.import_module('rebootpy')
+_ = importlib.import_module('pykakasi')
+kakasi = _.kakasi
 
 
-class MyClientPartyMember(rebootpy.ClientPartyMember):
-    ASSET_CONVERTER = {
-        'AthenaCharacter': rebootpy.ClientPartyMember.outfit,
-        'AthenaBackpack': rebootpy.ClientPartyMember.backpack,
-        'AthenaPet': rebootpy.ClientPartyMember.backpack,
-        'AthenaPetCarrier': rebootpy.ClientPartyMember.backpack,
-        'AthenaPickaxe': rebootpy.ClientPartyMember.pickaxe,
-        'AthenaDance': rebootpy.ClientPartyMember.emote,
-        'AthenaEmoji': rebootpy.ClientPartyMember.emote,
-        'AthenaToy': rebootpy.ClientPartyMember.emote,
-        'AthenaConsumableEmote': rebootpy.ClientPartyMember.emote
+Message = Union[
+    rebootpy.FriendMessage,
+    rebootpy.PartyMessage,
+    discord.Message,
+    WebMessage
+]
+Author = Union[
+    rebootpy.Friend,
+    rebootpy.PartyMember,
+    discord.User,
+    discord.Member,
+    WebUser
+]
+
+
+class Bot:
+    BACKEND_TO_API_CONVERTER = {
+        'AthenaBackpack': 'backpack',
+        'AthenaPickaxe': 'pickaxe',
+        'AthenaItemWrap': 'wrap',
+        'AthenaGlider': 'glider',
+        'AthenaCharacter': 'outfit',
+        'AthenaPet': 'pet',
+        'AthenaMusicPack': 'music',
+        'AthenaLoadingScreen': 'loadingscreen',
+        'AthenaDance': 'emote',
+        'AthenaSpray': 'spray',
+        'AthenaEmoji': 'emoji',
+        'AthenaSkyDiveContrail': 'contrail',
+        'AthenaPetCarrier': 'petcarrier',
+        'AthenaToy': 'toy',
+        'AthenaConsumableEmote': 'consumableemote',
+        'AthenaBattleBus': 'battlebus',
+        'AthenaVictoryPose': 'ridethepony',
+        'BannerToken': 'banner'
     }
-    VARIANTS_CONVERTER = {
-        'AthenaCharacter': rebootpy.ClientPartyMember.outfit_variants,
-        'AthenaBackpack': rebootpy.ClientPartyMember.backpack_variants,
-        'AthenaPet': rebootpy.ClientPartyMember.backpack_variants,
-        'AthenaPetCarrier': rebootpy.ClientPartyMember.backpack_variants,
-        'AthenaPickaxe': rebootpy.ClientPartyMember.pickaxe_variants,
-        'AthenaDance': None,
-        'AthenaEmoji': None,
-        'AthenaToy': None,
-        'AthenaConsumableEmote': None
+    API_TO_BACKEND_CONVERTER = {
+        v: k for k, v in BACKEND_TO_API_CONVERTER.items()
     }
-    ASSET_PATH_CONVERTER = {
-        'AthenaCharacter': ("AthenaCharacterItemDefinition'/Game/Athena/Items/"
-                            "Cosmetics/Characters/{0}.{0}'"),
-        'AthenaBackpack': ("AthenaBackpackItemDefinition'/Game/Athena/Items/"
-                           "Cosmetics/Backpacks/{0}.{0}'"),
-        'AthenaPet': ("AthenaPetItemDefinition'/Game/Athena/Items/"
-                      "Cosmetics/Pets/{0}.{0}'"),
-        'AthenaPetCarrier': ("AthenaPetCarrierItemDefinition'/Game/Athena/Items/"
-                             "Cosmetics/PetCarriers/{0}.{0}'"),
-        'AthenaPickaxe': ("AthenaPickaxeItemDefinition'/Game/Athena/Items/"
-                          "Cosmetics/Pickaxes/{0}.{0}'"),
-        'AthenaDance': ("AthenaDanceItemDefinition'/Game/Athena/Items/"
-                        "Cosmetics/Dances/{0}.{0}'"),
-        'AthenaEmoji': ("AthenaDanceItemDefinition'/Game/Athena/Items/"
-                        "Cosmetics/Dances/Emoji/{0}.{0}'"),
-        'AthenaToy': ("AthenaToyItemDefinition'/Game/Athena/Items/"
-                      "Cosmetics/Toys/{0}.{0}'"),
-        'AthenaConsumableEmote': ("AthenaConsumableEmoteItemDefinition'/Game/Athena/Items/"
-                                  "Cosmetics/ConsumableEmotes/{0}.{0}"),
-        'HolidayCracker': ("AthenaDanceItemDefinition'/Game/Athena/Items/"
-                           "Cosmetics/Dances/HolidayCracker/{0}.{0}'"),
-        'PapayaComms': ("AthenaDanceItemDefinition'/Game/Athena/Items/"
-                        "Cosmetics/Dances/PapayaComms/{0}.{0}'"),
-        'Chugga': ("AthenaDanceItemDefinition'/Game/Athena/Items/"
-                   "Cosmetics/Dances/Chugga/{0}.{0}'"),
-        'PatPat': ("AthenaDanceItemDefinition'/Game/Athena/Items/"
-                   "Cosmetics/Dances/PatPat/{0}.{0}'")
+    BACKEND_TO_KEY_CONVERTER = {
+        'AthenaBackpack': 'backpack',
+        'AthenaPickaxe': 'pickaxe',
+        'AthenaItemWrap': 'wrap',
+        'AthenaGlider': 'glider',
+        'AthenaCharacter': 'outfit',
+        'AthenaPet': 'backpack',
+        'AthenaMusicPack': 'music',
+        'AthenaLoadingScreen': 'loadingscreen',
+        'AthenaDance': 'emote',
+        'AthenaSpray': 'emote',
+        'AthenaEmoji': 'emote',
+        'AthenaSkyDiveContrail': 'contrail',
+        'AthenaPetCarrier': 'backpack',
+        'AthenaToy': 'emote',
+        'AthenaConsumableEmote': 'emote',
+        'AthenaBattleBus': 'battlebus',
+        'AthenaVictoryPose': 'emote',
+        'BannerToken': 'banner'
     }
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.ASSET_FUNCTION_CONVERTER = {
-            'AthenaCharacter': self.set_outfit,
-            'AthenaBackpack': self.set_backpack,
-            'AthenaPet': self.set_backpack,
-            'AthenaPetCarrier': self.set_backpack,
-            'AthenaPickaxe': self.set_pickaxe,
-            'AthenaDance': self.set_emote,
-            'AthenaEmoji': self.set_emote,
-            'AthenaToy': self.set_emote,
-            'AthenaConsumableEmote': self.set_emote
-        }
-
-    @classmethod
-    def get_asset_path(cls, item: str, asset: Optional[str] = None) -> str:
-        if asset is not None:
-            if asset != '' and '.' not in asset:
-                if item == 'AthenaDance':
-                    if asset.lower().startswith('eid_holidaycracker'):
-                        item = 'HolidayCracker'
-                    elif asset.lower().endswith('papayacomms'):
-                        item = 'PapayaComms'
-                    elif  asset.lower().startswith('eid_chugga'):
-                        item = 'Chugga'
-                    elif  asset.lower().startswith('eid_patpat'):
-                        item = 'PatPat'
-                asset = cls.ASSET_PATH_CONVERTER[item].format(asset)
-        return asset
-
-    def asset(self, item: str) -> Optional[str]:
-        p = self.ASSET_CONVERTER.get(item)
-        if p is None:
-            return None
-        return p.fget(self)
-
-    def variants(self, item: str) -> list:
-        p = self.VARIANTS_CONVERTER.get(item)
-        if p is None:
-            return []
-        return p.fget(self)
-
-    async def change_asset(self, item: str,
-                           asset: Optional[str] = None,
-                           keep: Optional[bool] = True,
-                           do_point: Optional[bool] = True, **kwargs: Any) -> bool:
-        if item not in self.ASSET_FUNCTION_CONVERTER:
-            return False
-
-        if isinstance(asset, str) and asset:
-            matched = re.search(r"([^/\\.'\"]+)\.\1(?:['\"])?$", asset)
-            if matched:
-                asset = matched.group(1)
-            elif asset.startswith('<Item '):
-                matched = re.search(r"\bid=['\"]([^'\"]+)['\"]", asset)
-                if matched:
-                    asset = matched.group(1)
-
-        func = self.ASSET_FUNCTION_CONVERTER[item]
-        options = {}
-        if item in ('AthenaCharacter', 'AthenaBackpack', 'AthenaPet', 'AthenaPetCarrier'):
-            for key in ('variants', 'enlightenment', 'corruption'):
-                if key in kwargs and kwargs[key] is not None:
-                    options[key] = kwargs[key]
-        elif item == 'AthenaPickaxe':
-            if not asset:
-                asset = 'DefaultPickaxe'
-            if 'variants' in kwargs and kwargs['variants'] is not None:
-                options['variants'] = kwargs['variants']
-        else:
-            for key in ('run_for', 'section', 'key'):
-                if key in kwargs and kwargs[key] is not None:
-                    options[key] = kwargs[key]
-
-        if item in ('AthenaDance', 'AthenaEmoji', 'AthenaToy', 'AthenaConsumableEmote'):
-            if asset is None or asset == '':
-                await self.clear_emote()
-                if keep:
-                    self.client.emote = None
-                    self.client.emote_section = None
-            else:
-                if self.asset(item) == asset:
-                    await self.clear_emote()
-                await func(asset=asset, **options)
-                if keep:
-                    self.client.emote = asset
-                    self.client.emote_section = options.get('section')
-        else:
-            if keep:
-                await self.edit_and_keep(partial(func, asset=asset, **options))
-            else:
-                await func(asset=asset, **options)
-            if item == 'AthenaPickaxe' and do_point and self.client.config.get('fortnite', {}).get('do_point', False):
-                await self.change_asset('AthenaDance', 'EID_IceKing', keep=False, do_point=False)
-        return True
-
-    async def hide(self) -> None:
-        if self.client.is_creating_party():
-            return
-
-        if not await self.client.ensure_party_leader():
-            raise rebootpy.Forbidden('You must be the party leader '
-                                       'to perform this action')
-        party = self.party
-        if party != self.client.party:
-            raise rebootpy.PartyError('Client is not belong to '
-                                        'this member\'s party')
-
-        if not isinstance(self.party, rebootpy.ClientParty):
-            party = self.client.party
-
-        if party.add_hide_user(self.id):
-            await party.refresh_squad_assignments()
-
-    async def show(self) -> None:
-        if self.client.is_creating_party():
-            return
-
-        if not await self.client.ensure_party_leader():
-            raise rebootpy.Forbidden('You must be the party leader '
-                                       'to perform this action')
-        party = self.party
-        if party != self.client.party:
-            raise rebootpy.PartyError('Client is not belong to '
-                                        'this member\'s party')
-
-        if not isinstance(self.party, rebootpy.ClientParty):
-            party = self.client.party
-
-        if party.remove_hide_user(self.id):
-            await party.refresh_squad_assignments()
-
-
-class MyClientParty(rebootpy.ClientParty):
-    def __init__(self, client: 'Client', data: dict) -> None:
-        super().__init__(client, data)
-        self._hides = []
-        self.party_chat = []
-
-    def update_hide_users(self, user_ids: List[str]) -> None:
-        self._hides = user_ids
-
-    def add_hide_user(self, user_id: str) -> bool:
-        if user_id not in self._hides:
-            self._hides.append(user_id)
-            return True
-        return False
-
-    def remove_hide_user(self, user_id: str) -> bool:
-        if user_id in self._hides:
-            self._hides.remove(user_id)
-            return True
-        return False
-
-    async def hide(self, member: rebootpy.PartyMember) -> None:
-        if self.me is not None and not await self.client.ensure_party_leader():
-            raise rebootpy.Forbidden('You have to be leader for this action to work.')
-
-        self.add_hide_user(member.id)
-        if member.id in self._members.keys():
-            await self.refresh_squad_assignments()
-
-    async def show(self, member: rebootpy.PartyMember) -> None:
-        if self.me is not None and not await self.client.ensure_party_leader():
-            raise rebootpy.Forbidden('You have to be leader for this action to work.')
-
-        self.remove_hide_user(member.id)
-        if member.id in self._members.keys():
-            await self.refresh_squad_assignments()
-
-    def _convert_squad_assignments(self, assignments):
-        results = []
-        sub = 0
-        for member, assignment in assignments.items():
-            if assignment.hidden or member.id in self._hides:
-                sub += 1
-                continue
-
-            results.append({
-                'memberId': member.id,
-                'absoluteMemberIdx': assignment.position - sub,
-            })
-
-        return results
-
-
-
-    def construct_presence(self, text: Optional[str] = None) -> dict:
-        perm = self.config['privacy']['presencePermission']
-        if perm == 'Noone' or (perm == 'Leader' and (self.me is not None
-                                                     and not self.me.leader)):
-            join_data = {
-                'bInPrivate': True
-            }
-        else:
-            join_data = {
-                'sourceId': self.client.user.id,
-                'sourceDisplayName': self.client.user.display_name,
-                'sourcePlatform': self.client.platform.value,
-                'partyId': self.id,
-                'partyTypeId': 286331153,
-                'key': 'k',
-                'appId': 'Fortnite',
-                'buildId': self.client.party_build_id,
-                'partyFlags': -2024557306,
-                'notAcceptingReason': 0,
-                'pc': self.member_count,
-            }
-
-        status = text or self.client.status
-
-        try:
-            status  = self.client.eval_format(
-                status,
-                self.client.variables
-            )
-        except Exception:
-            status = None
-
-        _default_status = {
-            'Status': status,
-            'bIsPlaying': False,
-            'bIsJoinable': False,
-            'bHasVoiceSupport': False,
-            'SessionId': '',
-            'ProductName': 'Fortnite',
-            'Properties': {
-                'party.joininfodata.286331153_j': join_data,
-                'FortBasicInfo_j': {
-                    'homeBaseRating': 1,
-                },
-                'FortLFG_I': '0',
-                'FortPartySize_i': 1,
-                'FortSubGame_i': 1,
-                'InUnjoinableMatch_b': False,
-                'FortGameplayStats_j': {
-                    'state': '',
-                    'playlist': 'None',
-                    'numKills': 0,
-                    'bFellToDeath': False,
-                },
-                'GamePlaylistName_s': self.playlist_info[0],
-                'Event_PlayersAlive_s': '0',
-                'Event_PartySize_s': str(len(self._members)),
-                'Event_PartyMaxSize_s': str(self.max_size),
-            },
-        }
-        return _default_status
-
-
-class Client(rebootpy.Client):
-    ASSET_CONVERTER = {
-        'AthenaCharacter': rebootpy.PartyMember.outfit,
-        'AthenaBackpack': rebootpy.PartyMember.backpack,
-        'AthenaPet': rebootpy.PartyMember.backpack,
-        'AthenaPetCarrier': rebootpy.PartyMember.backpack,
-        'AthenaPickaxe': rebootpy.PartyMember.pickaxe,
-        'AthenaDance': rebootpy.PartyMember.emote,
-        'AthenaEmoji': rebootpy.PartyMember.emote,
-        'AthenaToy': rebootpy.PartyMember.emote,
-        'AthenaConsumableEmote': rebootpy.PartyMember.emote
+    BACKEND_TO_ID_CONVERTER = {
+        'AthenaCharacter': 'CID',
+        'AthenaBackpack': 'BID',
+        'AthenaPetCarrier': 'PetCarrier',
+        'AthenaPet': 'PetID',
+        'AthenaPickaxe': 'Pickaxe_ID',
+        'AthenaDance': 'EID',
+        'AthenaEmoji': 'Emoji',
+        'AthenaToy': 'Toy',
+        'AthenaConsumableEmote': 'EID',
     }
-    VARIANTS_CONVERTER = {
-        'AthenaCharacter': rebootpy.PartyMember.outfit_variants,
-        'AthenaBackpack': rebootpy.PartyMember.backpack_variants,
-        'AthenaPet': rebootpy.PartyMember.backpack_variants,
-        'AthenaPetCarrier': rebootpy.PartyMember.backpack_variants,
-        'AthenaPickaxe': rebootpy.PartyMember.pickaxe_variants,
-        'AthenaDance': None,
-        'AthenaEmoji': None,
-        'AthenaToy': None,
-        'AthenaConsumableEmote': None
-    }
-    PLATFORM_CONVERTER = {
-        rebootpy.Platform.WINDOWS: "Windows",
-        rebootpy.Platform.MAC: "Mac",
-        rebootpy.Platform.PLAYSTATION: "PlayStation 4",
-        rebootpy.Platform.PLAYSTATION_5: "PlayStation 5",
-        rebootpy.Platform.XBOX: "Xbox One",
-        rebootpy.Platform.XBOX_X: "Xbox One X",
-        rebootpy.Platform.SWITCH: "Switch",
-        rebootpy.Platform.SWITCH_2: "Switch2",
-        rebootpy.Platform.IOS: "IOS",
-        rebootpy.Platform.ANDROID: "Android"
-    }
+    VARIANT_FORMATS = [
+        'Mat',
+        'Stage',
+        'Emissive',
+        'Stage',
+        'Particle'
+        'Numeric.',
+        'Color.'
+    ]
 
-    def __init__(self, bot: 'Bot', config: dict, num: int,
-                 auth: rebootpy.Auth, *, loop: asyncio.AbstractEventLoop = None,
-                 **kwargs) -> None:
-        self.bot = bot
-        self.config = config
-        self.num = num
-        self.commands = self.bot.commands
-        self.localize = self.bot.localize
-        self.all_commands = self.bot.all_commands
-        self.whitelist_commands = self.bot.whitelist_commands
-        self.user_commands = self.bot.user_commands
-        self.custom_commands = self.bot.custom_commands
-        self.replies = self.bot.replies
-        self.disabled_replies = []
-        self.searcher = Searcher(
-            self.bot,
-            self.bot.main_items,
-            self.bot.sub_items,
-            self.bot.main_playlists,
-            self.bot.sub_playlists,
-            self.config['case_insensitive'],
-            self.config['convert_kanji']
-        )
+    def __init__(self, mode: str, loop: asyncio.AbstractEventLoop,
+                 dev: Optional[bool] = False,
+                 use_device_code: Optional[bool] = False,
+                 use_device_auth: Optional[bool] = False,
+                 use_authorization_code: Optional[bool] = False) -> None:
+        self.mode = mode
+        self.loop = loop
+        self.dev = dev
+        self.use_device_code = use_device_code
+        self.use_device_auth = use_device_auth
+        self.use_authorization_code = use_authorization_code
 
-        kwargs.setdefault('default_party_member_config', rebootpy.DefaultPartyMemberConfig(cls=MyClientPartyMember))
-        kwargs.setdefault('default_party_config', rebootpy.DefaultPartyConfig(cls=MyClientParty))
-        super().__init__(auth=auth, **kwargs)
-        self.loop = loop if loop is not None else asyncio.get_running_loop()
+        self.input_lock = asyncio.Lock()
+        self.clients = []
+        self.updater = Updater(self)
+        self.web = Web(self, 'modules_bot')
+        self.web_text = ''
+        self.server = None
+        self.lang_dir = 'lang'
+        self.item_dir = 'item'
+        os.makedirs(self.item_dir, exist_ok=True)
 
-        self._is_booting = False
         self.booted_at = None
-        self.emote = None
-        self.emote_section = None
-        self.do_point = self.config['fortnite'].get('do_point', False)
-
-        self.client_id = config.get('id')
-        self.config_user_pattern = re.compile(
-            r"<User id='(?P<id>[a-z0-9]{32})' "
-            r"display_name=(?P<display_name>('.+'|None)) "
-            r"external_auths=(?P<external_auths>\["
-            r"(\"<ExternalAuth external_id=('.+'|None) "
-            r"external_display_name=('.+'|None) "
-            r"type='.+'>\")?(, \"<ExternalAuth external_id=('.+'|None) "
-            r"external_display_name=('.+'|None) "
-            r"type='.+'>\")*"
-            r"\])>"
-        )
         self.return_pattern = re.compile(
-            r"(?P<space>\s*)(return|return\s+(?P<text>.*))\s*"
+            r'(?P<space>\s*)(return|return\s+(?P<text>.*))\s*'
         )
-        self._members = {}
+        self.formatter = EvalFormatter()
+        self.kakasi = kakasi()
+        self.kakasi.setMode('J', 'H')
+        self.converter = self.kakasi.getConverter()
+        self.localize = None
 
-        _events = [
-            'party_member_kick',
-            'party_member_zombie',
-            'party_member_reconnect',
-            'party_member_expire',
-            'party_member_update',
-            'party_member_join',
-            'party_member_leave'
+        self.all_commands = {
+            attr.name: attr
+            for attr in DefaultCommands.__dict__.values()
+            if isinstance(attr, Command)
+        }
+
+        self.none_data = {
+            'real_value': None,
+            'value': 'null',
+            'display_value': self.l('none_none', default='null')
+        }
+        self.select_bool = [
+            {
+                'real_value': True,
+                'value': 'true',
+                'display_value': self.l('bool_true', default='true')
+            },
+            {
+                'real_value': False,
+                'value': 'false',
+                'display_value': self.l('bool_false', default='false')
+            }
         ]
-        for event in _events:
-            self.add_event_handler(event, self.store_member_event)
-        self.add_event_handler('party_member_promote', self.store_leader_event)
-        self.add_event_handler('party_member_confirm', self.store_join_confirmation_event)
+        self.select_event_join = [
+            {
+                'real_value': i,
+                'value': i,
+                'display_value': self.l(f'event_join_{i}', default=i)
+            } for i in ['me', 'user']
+        ]
+        self.select_event_leave = [
+            {
+                'real_value': i,
+                'value': i,
+                'display_value': self.l(f'event_leave_{i}', default=i)
+            } for i in ['me', 'user']
+        ]
+        self.select_platform = [
+            {
+                'real_value': i,
+                'value': i,
+                'display_value': self.l(f'platform_{i}', default=i)
+            } for i in ['WIN', 'MAC', 'PSN', 'PS5', 'XBL',
+                        'XBX', 'XBS', 'SWT', 'IOS', 'AND']
+        ]
+        self.select_privacy = [
+            {
+                'real_value': i,
+                'value': i,
+                'display_value': self.l(f'privacy_{i.lower()}', default=i.upper())
+            } for i in ['PUBLIC', 'FRIENDS_ALLOW_FRIENDS_OF_FRIENDS',
+                        'FRIENDS', 'PRIVATE_ALLOW_FRIENDS_OF_FRIENDS',
+                        'PRIVATE']
+        ]
+        self.select_status = [
+            {
+                'real_value': i,
+                'value': i,
+                'display_value': self.l(f'status_type_{i}', default=i)
+            } for i in ['playing', 'streaming', 'listening', 'watching', 'competing']
+        ]
+        self.select_matchmethod = [
+            {
+                'real_value': i,
+                'value': i,
+                'display_value': self.l(f'matchmethod_{i}', default=i)
+            } for i in ['full', 'contains', 'starts', 'ends']
+        ]
+        self.select_lang = [
+            {
+                'real_value': re.sub(r'lang(\\|/)', '', i).replace('.json', ''),
+                'value': re.sub(r'lang(\\|/)', '', i).replace('.json', ''),
+                'display_value': re.sub(r'lang(\\|/)', '', i).replace('.json', '')
+            } for i in glob('lang/*.json') if not i.endswith('_old.json')
+        ]
+        self.select_api_lang = [
+            {
+                'real_value': i,
+                'value': i,
+                'display_value': i
+            } for i in ['ar', 'de', 'en', 'es', 'es-419', 'fr', 'it', 'ja',
+                        'ko', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-Hant']
+        ]
+        self.select_api = [
+            {
+                'real_value': i,
+                'value': i,
+                'display_value': i
+            } for i in ['Fortnite-API', 'FortniteApi.io']
+        ]
+        self.select_loglevel = [
+            {
+                'real_value': i,
+                'value': i,
+                'display_value': self.l(f'loglevel_{i}', default=i)
+            } for i in ['normal', 'info', 'debug']
+        ]
+        self.select_run_when = [
+            {
+                'real_value': i,
+                'value': i,
+                'display_value': self.l(f'run_when_{i}', default=i)
+            } for i in ['before_command', 'after_command']
+        ]
 
-        self.webhook = WebhookClient(self, self.bot, self.loop, self.bot.http)
-        self.webhook.start()
+        self.multiple_select_user_type = [
+            {
+                'real_value': i,
+                'value': i,
+                'display_value': self.l(f'multiple_select_user_{i}', default=i)
+            } for i in ['user', 'whitelist', 'blacklist', 'owner', 'bot']
+        ]
+        self.multiple_select_user_operation = [
+            {
+                'real_value': i,
+                'value': i,
+                'display_value': self.l(f'multiple_select_operation_{i}', default=i)
+            } for i in ['kick', 'remove', 'block', 'blacklist']
+        ]
+        self.multiple_select_platform = self.select_platform
 
-        self.prev = {}
-        self.select = {}
-        self.party_hides = {}
-        self.join_requests = {}
-        self.invites = {}
-        self.stoppable_tasks = []
-        self.invite_interval = False
-        self.invite_interval_handle = None
-
-        self.outfit_mimic = []
-        self.backpack_mimic = []
-        self.pickaxe_mimic = []
-        self.emote_mimic = []
-        self._owner = {}
-        self._whitelist = {}
-        self._blacklist = {}
-        self._botlist = {}
-        self._invitelist = {}
-        self.whisper = {}
-        self.party_chat = {
-            'party_id': None,
-            'party_chat': []
+        self.config = None
+        self.config_tags = {
+            "['clients']": [list, dict, 'client_config'],
+            "['discord']": [dict],
+            "['discord']['enabled']": [bool, 'select_bool'],
+            "['discord']['token']": [str],
+            "['discord']['owner']": [list, str, 'can_be_none'],
+            "['discord']['channels']": [list, str],
+            "['discord']['status']": [str],
+            "['discord']['status_type']": [str, 'select_status'],
+            "['discord']['chat_max']": [int, 'can_be_none'],
+            "['discord']['chat_max_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['discord']['command_enable_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['discord']['blacklist']": [list, str],
+            "['discord']['whitelist']": [list, str],
+            "['discord']['prefix']": [list, str, 'can_be_none'],
+            "['discord']['exec']": [dict],
+            "['discord']['exec']['ready']": [list, str, 'can_be_none', 'accept_empty'],
+            "['web']": [dict],
+            "['web']['enabled']": [bool, 'select_bool'],
+            "['web']['ip']": [str],
+            "['web']['port']": [int],
+            "['web']['password']": [str],
+            "['web']['login_required']": [bool, 'select_bool'],
+            "['web']['command_web']": [bool, 'select_bool'],
+            "['web']['access_log']": [bool, 'select_bool'],
+            "['web']['prefix']": [list, str, 'can_be_none'],
+            "['check_update_on_startup']": [bool, 'select_bool'],
+            "['restart_in']": [int, 'can_be_none'],
+            "['lang']": [str, 'select_lang'],
+            "['search_lang']": [str, 'select_api_lang'],
+            "['sub_search_lang']": [str, 'select_api_lang'],
+            "['api']": [str, 'select_api'],
+            "['api_key']": [str, 'can_be_none'],
+            "['discord_log']": [str, 'can_be_none'],
+            "['omit_over2000']": [bool, 'select_bool'],
+            "['skip_if_overflow']": [bool, 'select_bool'],
+            "['hide_password']": [bool, 'select_bool'],
+            "['hide_token']": [bool, 'select_bool'],
+            "['hide_webhook']": [bool, 'select_bool'],
+            "['hide_weburl']": [bool, 'select_bool'],
+            "['no_logs']": [bool, 'select_bool'],
+            "['loglevel']": [str, 'select_loglevel'],
+            "['debug']": [bool, 'select_bool']
+        }
+        self.client_config_tags = {
+            "['fortnite']": [dict],
+            "['fortnite']['nickname']": [str, 'can_be_none'],
+            "['fortnite']['owner']": [list, str, 'can_be_none'],
+            "['fortnite']['outfit']": [str, 'can_be_none'],
+            "['fortnite']['outfit_style']": [list, str, 'can_be_none'],
+            "['fortnite']['ng_outfits']": [list, str, 'can_be_none'],
+            "['fortnite']['ng_outfit_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['ng_outfit_operation']": [list, str, 'multiple_select_user_operation', 'can_be_none'],
+            "['fortnite']['ng_outfit_reply']": [str, 'can_be_none'],
+            "['fortnite']['join_outfit']": [str, 'can_be_none'],
+            "['fortnite']['join_outfit_style']": [list, str, 'can_be_none'],
+            "['fortnite']['join_outfit_on']": [str, 'select_event_join'],
+            "['fortnite']['leave_outfit']": [str, 'can_be_none'],
+            "['fortnite']['leave_outfit_style']": [list, str, 'can_be_none'],
+            "['fortnite']['leave_outfit_on']": [str, 'select_event_leave'],
+            "['fortnite']['outfit_mimic_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['outfit_lock_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['backpack']": [str, 'can_be_none'],
+            "['fortnite']['backpack_style']": [list, str, 'can_be_none'],
+            "['fortnite']['ng_backpacks']": [list, str, 'can_be_none'],
+            "['fortnite']['ng_backpack_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['ng_backpack_operation']": [list, str, 'multiple_select_user_operation', 'can_be_none'],
+            "['fortnite']['ng_backpack_reply']": [str, 'can_be_none'],
+            "['fortnite']['join_backpack']": [str, 'can_be_none'],
+            "['fortnite']['join_backpack_style']": [list, str, 'can_be_none'],
+            "['fortnite']['join_backpack_on']": [str, 'select_event_join'],
+            "['fortnite']['leave_backpack']": [str, 'can_be_none'],
+            "['fortnite']['leave_backpack_style']": [list, str, 'can_be_none'],
+            "['fortnite']['leave_backpack_on']": [str, 'select_event_leave'],
+            "['fortnite']['backpack_mimic_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['backpack_lock_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['pickaxe']": [str, 'can_be_none'],
+            "['fortnite']['pickaxe_style']": [list, str, 'can_be_none'],
+            "['fortnite']['do_point']": [bool, 'select_bool'],
+            "['fortnite']['ng_pickaxes']": [list, str, 'can_be_none'],
+            "['fortnite']['ng_pickaxe_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['ng_pickaxe_operation']": [list, str, 'multiple_select_user_operation', 'can_be_none'],
+            "['fortnite']['ng_pickaxe_reply']": [str, 'can_be_none'],
+            "['fortnite']['join_pickaxe']": [str, 'can_be_none'],
+            "['fortnite']['join_pickaxe_style']": [list, str, 'can_be_none'],
+            "['fortnite']['join_pickaxe_on']": [str, 'select_event_join'],
+            "['fortnite']['leave_pickaxe']": [str, 'can_be_none'],
+            "['fortnite']['leave_pickaxe_style']": [list, str, 'can_be_none'],
+            "['fortnite']['leave_pickaxe_on']": [str, 'select_event_leave'],
+            "['fortnite']['pickaxe_mimic_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['pickaxe_lock_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['emote']": [str],
+            "['fortnite']['emote_section']": [int, 'can_be_none'],
+            "['fortnite']['repeat_emote_when_join']": [bool, 'select_bool'],
+            "['fortnite']['ng_emotes']": [list, str, 'can_be_none'],
+            "['fortnite']['ng_emote_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['ng_emote_operation']": [list, str, 'multiple_select_user_operation', 'can_be_none'],
+            "['fortnite']['ng_emote_reply']": [str, 'can_be_none'],
+            "['fortnite']['join_emote']": [str, 'can_be_none'],
+            "['fortnite']['join_emote_section']": [int, 'can_be_none'],
+            "['fortnite']['join_emote_on']": [str, 'select_event_join'],
+            "['fortnite']['leave_emote']": [str, 'can_be_none'],
+            "['fortnite']['leave_emote_section']": [int, 'can_be_none'],
+            "['fortnite']['leave_emote_on']": [str, 'select_event_leave'],
+            "['fortnite']['emote_mimic_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['emote_lock_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['leave_delay_for']": [float],
+            "['fortnite']['refresh_on_reload']": [bool, 'select_bool'],
+            "['fortnite']['party']": [dict],
+            "['fortnite']['party']['privacy']": [str, 'select_privacy'],
+            "['fortnite']['party']['max_size']": [int, 'lambda x: 1 <= x <= 16'],
+            "['fortnite']['party']['allow_swap']": [bool, 'select_bool'],
+            "['fortnite']['party']['playlist']": [str],
+            "['fortnite']['level']": [int],
+            "['fortnite']['crowns']": [int],
+            "['fortnite']['tier']": [int],
+            "['fortnite']['platform']": [str, 'select_platform'],
+            "['fortnite']['ng_platforms']": [list, str, 'multiple_select_platform', 'can_be_none'],
+            "['fortnite']['ng_platform_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['ng_platform_operation']": [list, str, 'multiple_select_user_operation', 'can_be_none'],
+            "['fortnite']['ng_platform_reply']": [str, 'can_be_none'],
+            "['fortnite']['ng_names']": [list, dict, 'ng_names_config'],
+            "['fortnite']['ng_name_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['ng_name_operation']": [list, str, 'multiple_select_user_operation', 'can_be_none'],
+            "['fortnite']['ng_name_reply']": [str, 'can_be_none'],
+            "['fortnite']['status']": [str],
+            "['fortnite']['accept_invite_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['decline_invite_when']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['invite_interval']": [float, 'can_be_none'],
+            "['fortnite']['invite_interval_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['accept_friend_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['send_friend_request']": [bool, 'select_bool'],
+            "['fortnite']['whisper_enable_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['party_chat_enable_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['permission_command_operation']": [list, str, 'multiple_select_user_operation', 'can_be_none'],
+            "['fortnite']['accept_join_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['join_message']": [list, str, 'can_be_none', 'accept_empty'],
+            "['fortnite']['join_message_whisper']": [list, str, 'can_be_none', 'accept_empty'],
+            "['fortnite']['random_message']": [list, list, str, 'can_be_none', 'accept_empty'],
+            "['fortnite']['random_message_whisper']": [list, list, str, 'can_be_none', 'accept_empty'],
+            "['fortnite']['chat_max']": [int, 'can_be_none'],
+            "['fortnite']['chat_max_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['chat_max_operation']": [list, str, 'multiple_select_user_operation', 'can_be_none'],
+            "['fortnite']['kick_disconnect']": [bool, 'select_bool'],
+            "['fortnite']['kick_in_match']": [bool, 'select_bool'],
+            "['fortnite']['hide_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['fortnite']['blacklist']": [list, str],
+            "['fortnite']['blacklist_operation']": [list, str, 'multiple_select_user_operation', 'can_be_none'],
+            "['fortnite']['whitelist']": [list, str],
+            "['fortnite']['invitelist']": [list, str],
+            "['fortnite']['botlist']": [list, str],
+            "['fortnite']['botlist_operation']": [list, str, 'multiple_select_user_operation', 'can_be_none'],
+            "['fortnite']['prefix']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']": [dict],
+            "['fortnite']['exec']['ready']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['party_join_request']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['party_invite']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['friend_request']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['friend_add']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['friend_remove']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['friend_online']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['friend_offline']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['party_member_join']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['party_member_leave']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['party_member_confirm']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['party_member_kick']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['party_member_promote']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['party_update']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['party_member_update']": [list, str, 'can_be_none'],
+            "['fortnite']['exec']['party_member_disconnect']": [list, str, 'can_be_none'],
+            "['discord']": [dict],
+            "['discord']['enabled']": [bool, 'select_bool'],
+            "['discord']['token']": [str],
+            "['discord']['owner']": [list, str, 'can_be_none'],
+            "['discord']['channels']": [list, str],
+            "['discord']['status']": [str],
+            "['discord']['status_type']": [str, 'select_status'],
+            "['discord']['chat_max']": [int, 'can_be_none'],
+            "['discord']['chat_max_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['discord']['command_enable_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['discord']['blacklist']": [list, str],
+            "['discord']['whitelist']": [list, str],
+            "['discord']['prefix']": [list, str, 'can_be_none'],
+            "['discord']['exec']": [dict],
+            "['discord']['exec']['ready']": [list, str, 'can_be_none'],
+            "['ng_words']": [list, dict, 'ng_words_config'],
+            "['ng_word_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['ng_word_operation']": [list, str, 'multiple_select_user_operation', 'can_be_none'],
+            "['ng_word_reply']": [str, 'can_be_none'],
+            "['relogin_in']": [int, 'can_be_none'],
+            "['search_max']": [int, 'can_be_none'],
+            "['no_logs']": [bool, 'select_bool'],
+            "['loglevel']": [str, 'select_loglevel'],
+            "['discord_log']": [str, 'can_be_none'],
+            "['omit_over2000']": [bool, 'select_bool'],
+            "['skip_if_overflow']": [bool, 'select_bool'],
+            "['case_insensitive']": [bool, 'select_bool'],
+            "['convert_kanji']": [bool, 'select_bool']
+        }
+        self.ng_names_config_tags = {
+            "['matchmethod']": [str, 'select_matchmethod'],
+            "['word']": [str]
+        }
+        self.ng_words_config_tags = {
+            "['count']": [int],
+            "['matchmethod']": [str, 'select_matchmethod'],
+            "['words']": [list, str]
         }
 
-        async def _store_whisper(to, author, content):
-            if to not in self.whisper:
-                self.whisper[to] = {'display_name': (await self.fetch_user(to, cache=True)).display_name, 'content': []}
-            self.whisper[to]['content'].append({
-                'author': {
-                    'id': author.id,
-                    'display_name': author.display_name
-                },
-                'content': content,
-                'received_at': self.bot.strftime(datetime.datetime.utcnow())
-            })
-            self.dispatch_event(
-                'store_whisper',
-                to,
-                self.whisper[to]['content'][-1]
-            )
-
-        async def store_whisper(message):
-            await _store_whisper(message.author.id, message.author, message.content)
-
-        self.add_event_handler('friend_message', store_whisper)
-
-        async def store_sent_whisper(author, content):
-            await _store_whisper(author.id, self.user, content)
-
-        self.add_event_handler('friend_message_send', store_sent_whisper)
-
-        def _store_party_chat(party, author, content):
-            if party.id != self.party_id or self.party_id is None:
-                return
-            if self.party_chat['party_id'] is None:
-                self.party_chat['party_id'] = self.party_id
-            if self.party_id != self.party_chat['party_id']:
-                self.party_chat['party_id'] = self.party_id
-                self.party_chat['party_chat'].clear()
-                self.dispatch_event('clear_party_chat')
-            self.party_chat['party_chat'].append({
-                'author': {
-                    'id': author.id,
-                    'display_name': author.display_name
-                },
-                'content': content,
-                'received_at': self.bot.strftime(datetime.datetime.utcnow())
-            })
-            self.dispatch_event(
-                'store_party_chat',
-                self.party_chat['party_chat'][-1]
-            )
-
-        async def store_party_chat(message):
-            _store_party_chat(getattr(message, 'party', None) or getattr(message.author, 'party', None) or self.party, message.author, message.content)
-
-        self.add_event_handler('party_message', store_party_chat)
-
-        async def store_sent_party_chat(party, content):
-            _store_party_chat(party, self.user, content)
-
-        self.add_event_handler('party_message_send', store_sent_party_chat)
-
-        async def store_member_join(member):
-            system = rebootpy.User.__new__(rebootpy.User)
-            system._epicgames_display_name = 'System'
-            system._external_display_name = 'System'
-            system._id = None
-            system._external_auths = []
-            _store_party_chat(
-                member.party,
-                system,
-                self.bot.web.l('party_joined', member.display_name).get_text()
-            )
-
-        self.add_event_handler('party_member_join', store_member_join)
-
-        async def store_member_leave(member):
-            system = rebootpy.User.__new__(rebootpy.User)
-            system._epicgames_display_name = 'System'
-            system._external_display_name = 'System'
-            system._id = None
-            system._external_auths = []
-            _store_party_chat(
-                member.party,
-                system,
-                self.bot.web.l('party_left', member.display_name).get_text()
-            )
-
-        self.add_event_handler('party_member_leave', store_member_leave)
-        self.add_event_handler('party_member_kick', store_member_leave)
-
-        self.OPERATION_FUNC_CONVERTER = {
-            'kick': rebootpy.PartyMember.kick,
-            'remove': rebootpy.Friend.remove,
-            'block': rebootpy.User.block,
-            'blacklist': self.add_to_blacklist
+        self.commands = None
+        tags = [list, str, 'can_be_multiple']
+        tags2 = [list, str, 'can_be_multiple', 'lambda x: len(x) > 0']
+        self.commands_tags = {
+            **{
+                "['whitelist_commands']": tags,
+                "['user_commands']": tags,
+                "['prefix_to_item_search']": [bool, 'select_bool'],
+                "['command']": tags2,
+                "['ng_word']": tags2,
+                "['most']": tags2,
+                "['user']": tags2,
+                "['whitelist']": tags2,
+                "['blacklist']": tags2,
+                "['owner']": tags2,
+                "['bot']": tags2,
+                "['null']": tags2,
+                "['operation_kick']": tags2,
+                "['operation_remove']": tags2,
+                "['operation_block']": tags2,
+                "['operation_blacklist']": tags2,
+                "['add']": tags2,
+                "['remove']": tags2,
+                "['true']": tags2,
+                "['false']": tags2,
+                "['accept']": tags2,
+                "['decline']": tags2,
+                "['me']": tags2,
+                "['public']": tags2,
+                "['friends_allow_friends_of_friends']": tags2,
+                "['friends']": tags2,
+                "['private_allow_friends_of_friends']": tags2,
+                "['private']": tags2,
+                "['outfit']": tags2,
+                "['backpack']": tags2,
+                "['pickaxe']": tags2,
+                "['save']": tags2,
+                "['load']": tags2,
+                "['commands']": [dict]
+            },
+            **{
+                f"['commands']['{command}']": tags
+                for command in self.all_commands.keys()
+            }
         }
 
-        if self.config['discord']['enabled']:
-            intents = discord.Intents.default()
-            intents.message_content = True
+        self.custom_commands = None
+        self.custom_commands_tags = {
+            "['run_when']": [str, 'select_run_when'],
+            "['commands']": [list, dict, 'custom_commands_config']
+        }
+        self.custom_commands_config_tags = {
+            "['word']": [str],
+            "['allow_for']": [list, str, 'multiple_select_user_type', 'can_be_none'],
+            "['run']": [list, str, 'can_be_multiple']
+        }
 
-            self.discord_client = DiscordClient(self, self.config, intents=intents)
-        else:
-            self.discord_client = None
+        self.replies = None
+        self.replies_tags = {
+            "['run_when']": [str, 'select_run_when'],
+            "['prefix_to_replies']": [bool, 'select_bool'],
+            "['replies']": [list, dict, 'replies_config']
+        }
+        self.replies_config_tags = {
+            "['matchmethod']": [str, 'select_matchmethod'],
+            "['word']": [str],
+            "['reply']": [list, str, 'can_be_multiple', 'accept_empty'],
+            "['ct']": [int, 'can_be_none']
+        }
+
+        self.cosmetic_presets = None
+
+        self.config_item_pattern = re.compile(
+            r"<Item name='(?P<name>.+)' "
+            r"id='(?P<id>.+)' "
+            r"path='(?P<path>.+)'>"
+        )
+        self.config_playlist_pattern = re.compile(
+            r"<Playlist name='(?P<name>.+)' "
+            r"id='(?P<id>.+)'>"
+        )
+        self.config_variant_pattern = re.compile(
+            r"<Variant name='(?P<name>.+)' "
+            r"channel='(?P<channel>.+)' "
+            r"tag='(?P<tag>.+)'>"
+        )
+
+        self.http = HTTPClient(aiohttp.ClientSession())
+        self.webhook = None
+        self.discord_client = None
 
     @property
-    def _caches(self) -> dict:
-        return {
-            **self._members,
-            **self._blocked_users,
-            **self._pending_friends,
-            **self._friends,
-            **self._users
-        }
+    def loaded_clients(self) -> List[Client]:
+        return [client for client in self.clients if client.is_ready()]
 
-    def is_booting(self) -> bool:
-        return self._is_booting
+    @property
+    def loaded_client_ids(self) -> List[Client]:
+        return [client.user.id for client in self.loaded_clients]
 
-    def is_incoming_pending(self, user_id: str) -> bool:
-        return self.get_incoming_pending_friend(user_id) is not None
+    def add_command(self, command: Command) -> None:
+        if not isinstance(command, Command):
+            raise TypeError(f'command argument must be instance of {Command.__name__}')
+        if command.name in self.all_commands:
+            raise ValueError(f"Command '{command.name}' is already registered")
 
-    def is_outgoing_pending(self, user_id: str) -> bool:
-        return self.get_outgoing_pending_friend(user_id) is not None
+        self.all_commands[command.name] = command
+        for client in self.clients:
+            client.add_command(command)
 
-    def store_member(self, member: rebootpy.party.PartyMemberBase,
-                     *, try_cache: bool = True) -> rebootpy.party.PartyMemberBase:
-        try:
-            if try_cache:
-                return self._members[member.id]
-        except KeyError:
-            pass
+    def is_error(self) -> bool:
+        return (
+            self.error_config
+            or self.error_commands
+            or self.error_custom_commands
+            or self.error_replies
+        )
 
-        self._members[member.id] = member
-        return member
-
-    def get_member(self, user_id: str) -> Optional[rebootpy.party.PartyMemberBase]:
-        return self._members.get(user_id)
-
-    def get_as_user(self, user: Type[rebootpy.user.UserBase]) -> rebootpy.User:
-        return rebootpy.User(self, user.get_raw())
-
-    def get_cache_user(self, user_id: str) -> Optional[rebootpy.User]:
-        tries = [
-            self.get_user,
-            self.get_friend,
-            self.get_pending_friend,
-            self.get_blocked_user,
-            self.get_member
-        ]
-        for func in tries:
-            u = func(user_id)
-            if u is not None:
-                return self.get_as_user(u)
-
-    def refresh_caches(self, priority: int = 0) -> callable:
-        self._members.clear()
-        return super().refresh_caches(priority)
-
-    async def store_member_event(self, member: rebootpy.PartyMember) -> None:
-        self.store_member(member)
-
-
-    async def store_leader_event(self, old: rebootpy.PartyMember, new: rebootpy.PartyMember) -> None:
-        self.loop.create_task(self.store_member_event(old))
-        self.loop.create_task(self.store_member_event(new))
-
-    async def store_join_confirmation_event(self, confirmation: rebootpy.PartyJoinConfirmation) -> None:
-        self.store_user(confirmation.user.get_raw())
-
-    def is_display_name(self, value: str) -> bool:
-        if not isinstance(value, str):
-            return False
-        return re.fullmatch(r'[0-9a-fA-F]{32}', value) is None and re.fullmatch(
-            r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', value
-        ) is None
-
-    async def fetch_users(self, users, *,
-                          cache: bool = False,
-                          raw: bool = False) -> List[rebootpy.User]:
-        if len(users) == 0:
+    def get_device_auth_details(self) -> list:
+        if not self.isfile('device_auths'):
             return []
+        data = self.load_json('device_auths')
+        if isinstance(data, dict):
+            data = [dict(value, uuid=key) for key, value in data.items()
+                    if isinstance(value, dict)]
+        if not isinstance(data, list):
+            return []
+        result = []
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            uuid_value = entry.get('uuid') or entry.get('id')
+            if not uuid_value:
+                continue
+            result.append({
+                'uuid': uuid_value,
+                'account_id': entry.get('account_id') or entry.get('accountId'),
+                'device_id': entry.get('device_id') or entry.get('deviceId'),
+                'secret': entry.get('secret'),
+                'display_name': entry.get('display_name') or entry.get('displayName')
+            })
+        return result
 
-        _users = []
-        new = []
-        tasks = []
+    def store_device_auth_details(self, client_id: str, details: dict) -> None:
+        if not isinstance(details, dict) or not client_id:
+            return
+        account_id = details.get('account_id') or details.get('accountId')
+        device_id = details.get('device_id') or details.get('deviceId')
+        secret = details.get('secret')
+        if not all((account_id, device_id, secret)):
+            return
+        existing = self.get_device_auth_details()
+        for entry in existing:
+            if entry['uuid'] != client_id and entry.get('account_id') == account_id:
+                raise ValueError('Duplicate Epic Account ID')
+        previous = next((entry for entry in existing if entry['uuid'] == client_id), None)
+        updated = {
+            'uuid': client_id,
+            'account_id': account_id,
+            'device_id': device_id,
+            'secret': secret,
+            'display_name': details.get('display_name') or (previous or {}).get('display_name')
+        }
+        existing = [entry for entry in existing if entry['uuid'] != client_id]
+        existing.append(updated)
+        self.save_json('device_auths', existing)
 
-        def find_by_display_name(dn):
-            if cache:
-                for u in self._caches.values():
-                    try:
-                        if u.display_name is not None:
-                            if u.display_name.casefold() == dn.casefold():
-                                _users.append(u)
-                                return
-                    except AttributeError:
-                        pass
+    def update_device_auth_display_name(self, client_id: str, display_name: str) -> None:
+        if not client_id or not display_name:
+            return
+        existing = self.get_device_auth_details()
+        for entry in existing:
+            if entry['uuid'] == client_id:
+                if entry.get('display_name') != display_name:
+                    entry['display_name'] = display_name
+                    self.save_json('device_auths', existing)
+                return
 
-            task = self.http.account_graphql_get_by_display_name(elem)
-            tasks.append(task)
-
-        for elem in users:
-            if self.is_display_name(elem):
-                find_by_display_name(elem)
-            else:
-                if cache:
-                    p = self.get_cache_user(elem)
-                    if p:
-                        if raw:
-                            _users.append(p.get_raw())
-                        else:
-                            _users.append(p)
-                        continue
-                new.append(elem)
-
-        if len(tasks) > 0:
-            pfs = await asyncio.gather(*tasks)
-            for p_data in pfs:
-                accounts = p_data['account']
-                for account_data in accounts:
-                    if account_data['displayName'] is not None:
-                        new.append(account_data['id'])
-                        break
-                else:
-                    for account_data in accounts:
-                        if account_data['displayName'] is None:
-                            new.append(account_data['id'])
-                            break
-
-        chunk_tasks = []
-        chunks = [new[i:i + 100] for i in range(0, len(new), 100)]
-        for chunk in chunks:
-            task = self.http.account_get_multiple_by_user_id(chunk)
-            chunk_tasks.append(task)
-
-        if len(chunks) > 0:
-            d = await asyncio.gather(*chunk_tasks)
-            for results in d:
-                for result in results:
-                    if raw:
-                        _users.append(result)
-                    else:
-                        u = self.store_user(result, try_cache=cache)
-                        _users.append(u)
-        return _users
-
-    async def fetch_multiple_users(self, user_ids: List[str]) -> Dict[str, rebootpy.User]:
-        if len(user_ids) == 0:
+    def get_cosmetic_presets(self) -> dict:
+        if self.isfile('cosmetic_presets'):
+            return self.load_json('cosmetic_presets')
+        else:
             return {}
 
-        chunk_tasks = []
-        chunks = [user_ids[i:i + 100] for i in range(0, len(user_ids), 100)]
-        for chunk in chunks:
-            task = self.http.account_get_multiple_by_user_id(chunk)
-            chunk_tasks.append(task)
+    async def store_cosmetic_presets(self, account_id: str, details: dict) -> None:
+        existing = self.get_cosmetic_presets()
+        existing[account_id] = details
+        self.save_json('cosmetic_presets', existing)
 
-        users = {}
-        if len(chunks) > 0:
-            d = await asyncio.gather(*chunk_tasks)
-            for results in d:
-                for result in results:
-                    users[result['id']] = self.store_user(result, try_cache=False)
-        return users
+    def get_command_stats(self) -> dict:
+        if self.isfile('command_stats'):
+            return self.load_json('command_stats')
+        else:
+            return {}
 
-    async def join_party(self, party_id: str) -> rebootpy.ClientParty:
-        hides = self.party_hides.get(party_id)
-        if hides is None:
-            self.party_hides[party_id] = []
-        party = await super().join_party(party_id)
-        party.update_hide_users(self.party_hides[party_id])
-        return party
+    def store_command_stats(self) -> None:
+        self.save_json('command_stats', self.command_stats)
 
-    async def join_party_ping(self, party_id: str,
-                              pinger_id: str) -> rebootpy.ClientParty:
-        hides = self.party_hides.get(party_id)
-        if hides is None:
-            self.party_hides[party_id] = []
-        party = await super().join_party_ping(party_id, pinger_id)
-        party.update_hide_users(self.party_hides[party_id])
-        return party
+    def convert_td(self, td: datetime.timedelta) -> Tuple[int, int, int, int]:
+        m, s = divmod(td.seconds, 60)
+        h, m = divmod(m, 60)
+        return td.days, h, m, s
 
-    async def set_presence(self, status: str, *,
-                           away: rebootpy.AwayStatus = rebootpy.AwayStatus.ONLINE) -> Callable:
-        if not isinstance(status, str):
-            raise TypeError('status must be a str')
-
-        self.status = status
-        self.away = away
-        if self.party is not None:
-            status = self.party.construct_presence(status)
-
-        await self.xmpp.send_presence(
-            status=status,
-            show=away.value
-        )
-
-    async def send_presence(self, status: Union[str, dict], *,
-                            away: rebootpy.AwayStatus = rebootpy.AwayStatus.ONLINE,
-                            to: Optional[str] = None) -> None:
-        if isinstance(status, str) and self.party is not None:
-            status = self.party.construct_presence(status)
-
-        await self.xmpp.send_presence(
-            status=status,
-            show=away.value,
-            to=to
-        )
-
-    async def close(self, *args: Any, **kwargs: Any) -> None:
-        tasks = [super().close(*args, **kwargs)]
-        if self.discord_client is not None:
-            tasks.append(self.discord_client.close())
-        await asyncio.gather(*tasks)
-
-    async def start(self, *args: Any, **kwargs: Any) -> None:
-        self._is_booting = True
-        try:
-            tasks = [super().start(*args, **kwargs)]
-            if self.discord_client is not None and self.discord_client.config['discord']['token']:
-                tasks.append(self.discord_client.start(self.discord_client.config['discord']['token']))
-            await asyncio.gather(*tasks)
-        finally:
-            self._is_booting = False
-
-
-    async def send_friend_request(self, user: Type[rebootpy.user.UserBase],
-                                  message: Optional[MyMessage] = None) -> Optional[Exception]:
-        try:
-            await user.add()
-        except rebootpy.DuplicateFriendship as e:
-            self.debug_print_exception(e)
-            text = self.l(
-                'error_duplicate_friendship',
-                self.name(user)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except rebootpy.FriendshipRequestAlreadySent as e:
-            self.debug_print_exception(e)
-            text = self.l(
-                'error_friendship_request_already_sent',
-                self.name(user)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except rebootpy.MaxFriendshipsExceeded as e:
-            self.debug_print_exception(e)
-            text = self.l(
-                'error_max_friendships_exceeded_send',
-                self.name(user)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except rebootpy.InviteeMaxFriendshipRequestsExceeded as e:
-            self.debug_print_exception(e)
-            text = self.l(
-                'error_invitee_max_friendship_requests_exceeded',
-                self.name(user)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except rebootpy.Forbidden as e:
-            self.debug_print_exception(e)
-            text = self.l(
-                'error_forbidden_send',
-                self.name(user)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except Exception as e:
-            m = 'errors.com.epicgames.friends.outgoing_friendships_limit_exceeded'
-            if isinstance(e, rebootpy.HTTPException) and e.message_code == m:
-                self.debug_print_exception(e)
-                text = self.l(
-                    'error_max_outgoing_requests_exceeded',
-                    self.name(user)
-                )
-                self.send(
-                    text,
-                    add_p=self.time,
-                    file=sys.stderr
-                )
-                if message is not None:
-                    await message.reply(text)
-            else:
-                self.print_exception(e)
-                text = self.l(
-                    'error_while_accepting_friend_request',
-                    self.name(user)
-                )
-                self.send(
-                    text,
-                    add_p=self.time,
-                    file=sys.stderr
-                )
-                if message is not None:
-                    await message.reply(text)
-            return e
-
-    async def remove_friend(self, friend: rebootpy.Friend,
-                            message: Optional[MyMessage] = None) -> Optional[Exception]:
-        try:
-            await friend.remove()
-        except Exception as e:
-            self.print_exception(e)
-            text = self.l(
-                'error_while_removing_friend',
-                self.name(friend)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-
-    async def accept_request(self, request: rebootpy.IncomingPendingFriend,
-                             message: Optional[MyMessage] = None) -> Union[rebootpy.Friend, Exception]:
-        try:
-            return await request.accept()
-        except rebootpy.DuplicateFriendship as e:
-            self.debug_print_exception(e)
-            text = self.l(
-                'error_duplicate_friendship',
-                self.name(request)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except rebootpy.FriendshipRequestAlreadySent as e:
-            self.debug_print_exception(e)
-            text = self.l(
-                'error_friendship_request_already_sent',
-                self.name(request)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except rebootpy.MaxFriendshipsExceeded as e:
-            self.debug_print_exception(e)
-            text = self.l(
-                'error_max_friendships_exceeded_accept',
-                self.name(request)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except rebootpy.InviteeMaxFriendshipsExceeded as e:
-            self.debug_print_exception(e)
-            text = self.l(
-                'error_invitee_max_friendships_exceeded',
-                self.name(request)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except Exception as e:
-            self.print_exception(e)
-            text = self.l(
-                'error_while_accepting_friend_request',
-                self.name(request)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-
-    async def decline_request(self, request: Union[rebootpy.IncomingPendingFriend, rebootpy.OutgoingPendingFriend],
-                              message: Optional[MyMessage] = None) -> Optional[Union[rebootpy.Friend, Exception]]:
-        try:
-            if isinstance(request, rebootpy.IncomingPendingFriend):
-                return await request.decline()
-            else:
-                return await request.cancel()
-        except Exception as e:
-            self.print_exception(e)
-            text = self.l(
-                'error_while_declining_fiend_request',
-                self.name(request)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-
-    async def join_party_friend(self, friend: rebootpy.Friend,
-                                message: Optional[MyMessage] = None) -> Union[rebootpy.ClientParty, Exception]:
-        presence = friend.last_presence
-        party = None
-        if presence is not None and presence.party is not None:
-            party = presence.party
-        try:
-            return await friend.join_party()
-        except rebootpy.PartyError as e:
-            self.debug_print_exception(e)
-            if self.config['loglevel'] == 'normal' or party is None:
-                text = self.l(
-                    'already_member_of_this_party_friend',
-                    self.name(friend)
-                )
-            else:
-                text = self.l(
-                    'already_member_of_this_party_friend_info',
-                    self.name(friend),
-                    party.id
-                )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except rebootpy.PartyIsFull as e:
-            self.debug_print_exception(e)
-            if self.config['loglevel'] == 'normal' or party is None:
-                text = self.l(
-                    'party_full_friend',
-                    self.name(friend)
-                )
-            else:
-                text = self.l(
-                    'party_full_friend_info',
-                    self.name(friend),
-                    party.id
-                )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except rebootpy.NotFound as e:
-            self.debug_print_exception(e)
-            if self.config['loglevel'] == 'normal' or party is None:
-                text = self.l(
-                    'party_not_found_friend',
-                    self.name(friend)
-                )
-            else:
-                text = self.l(
-                    'party_not_found_friend_info',
-                    self.name(friend),
-                    party.id
-                )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except rebootpy.Forbidden as e:
-            self.debug_print_exception(e)
-            if self.config['loglevel'] == 'normal' or party is None:
-                text = self.l(
-                    'not_allowed_to_join_this_party_friend',
-                    self.name(friend)
-                )
-            else:
-                text = self.l(
-                    'not_allowed_to_join_this_party_friend_info',
-                    self.name(friend),
-                    party.id
-                )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except Exception as e:
-            self.print_exception(e)
-            if self.config['loglevel'] == 'normal' or party is None:
-                text = self.l(
-                    'error_while_joining_party_friend',
-                    self.name(friend)
-                )
-            else:
-                text = self.l(
-                    'error_while_joining_party_friend_info',
-                    self.name(friend),
-                    party.id
-                )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-
-    async def join_party_id(self, party_id: str,
-                            message: Optional[MyMessage] = None) -> rebootpy.ClientParty:
-        try:
-            return await self.join_party(party_id=party_id)
-        except rebootpy.PartyError as e:
-            self.debug_print_exception(e)
-            if self.config['loglevel'] == 'normal':
-                text = self.l('already_member_of_this_party')
-            else:
-                text = self.l(
-                    'already_member_of_this_party_info',
-                    party_id
-                )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except rebootpy.PartyIsFull as e:
-            self.debug_print_exception(e)
-            if self.config['loglevel'] == 'normal':
-                text = self.l('party_full')
-            else:
-                text = self.l(
-                    'party_full_info',
-                    party_id
-                )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except rebootpy.NotFound as e:
-            self.debug_print_exception(e)
-            if self.config['loglevel'] == 'normal':
-                text = self.l('party_not_found')
-            else:
-                text = self.l(
-                    'party_not_found_info',
-                    party_id
-                )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except rebootpy.Forbidden as e:
-            self.debug_print_exception(e)
-            if self.config['loglevel'] == 'normal':
-                text = self.l('not_allowed_to_join_this_party')
-            else:
-                text = self.l(
-                    'not_allowed_to_join_this_party_info',
-                    party_id
-                )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except Exception as e:
-            self.print_exception(e)
-            if self.config['loglevel'] == 'normal':
-                text = self.l('error_while_joining_party')
-            else:
-                text = self.l(
-                    'error_while_joining_party_info',
-                    party_id
-                )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-
-    async def send_join_request(self, friend: rebootpy.Friend,
-                                message: Optional[MyMessage] = None) -> Optional[Exception]:
-        try:
-            await friend.request_to_join()
-        except rebootpy.PartyError as e:
-            self.debug_print_exception(e)
-            if self.config['loglevel'] == 'normal':
-                text = self.l(
-                    'already_member_of_this_party_friend',
-                    self.name(friend)
-                )
-            else:
-                text = self.l(
-                    'already_member_of_this_party_friend_info',
-                    self.name(friend),
-                    self.party.id
-                )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except Exception as e:
-            self.print_exception(e)
-            if self.config['loglevel'] == 'normal':
-                text = self.l(
-                    'error_while_inviting_friend',
-                    self.name(friend)
-                )
-            else:
-                text = self.l(
-                    'error_while_inviting_friend_info',
-                    self.name(friend),
-                    self.party.id
-                )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-
-    async def invite_friend(self, friend: rebootpy.Friend,
-                            message: Optional[MyMessage] = None) -> rebootpy.SentPartyInvitation:
-        try:
-            await friend.invite()
-        except rebootpy.PartyError as e:
-            self.debug_print_exception(e)
-            if self.party.get_member(friend.id) is not None:
-                if self.config['loglevel'] == 'normal':
-                    text = self.l(
-                        'already_member_of_this_party_friend',
-                        self.name(friend)
-                    )
-                else:
-                    text = self.l(
-                        'already_member_of_this_party_friend_info',
-                        self.name(friend),
-                        self.party.id
-                    )
-            else:
-                if self.config['loglevel'] == 'normal':
-                    text = self.l('party_full')
-                else:
-                    text = self.l(
-                        'party_full_info',
-                        self.party.id
-                    )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except Exception as e:
-            self.print_exception(e)
-            if self.config['loglevel'] == 'normal':
-                text = self.l(
-                    'error_while_inviting_friend',
-                    self.name(friend)
-                )
-            else:
-                text = self.l(
-                    'error_while_inviting_friend_info',
-                    self.name(friend),
-                    self.party.id
-                )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-
-    async def user_block(self, user: Type[rebootpy.user.UserBase],
-                         message: Optional[MyMessage] = None) -> Optional[Exception]:
-        try:
-            await user.block()
-        except Exception as e:
-            self.print_exception(e)
-            text = self.l(
-                'error_while_blocking_user',
-                self.name(user)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-
-    async def user_unblock(self, blocked_user: rebootpy.BlockedUser,
-                           message: Optional[MyMessage] = None) -> Optional[Exception]:
-        try:
-            await blocked_user.unblock()
-        except Exception as e:
-            self.print_exception(e)
-            text = self.l(
-                'error_while_unblocking_user',
-                self.name(blocked_user)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-
-    async def ensure_party_leader(self, force_refresh: bool = False) -> bool:
-        party = getattr(self, 'party', None)
-        me = getattr(party, 'me', None)
-        if party is None or me is None:
-            return False
-        if me.leader and not force_refresh:
-            return True
-        party_id = party.id
-        try:
-            party_data = await self.http.party_lookup(party_id)
-        except rebootpy.HTTPException as error:
-            if getattr(error, 'message_code', None) == 'errors.com.epicgames.social.party.party_not_found':
+    def isfile(self, key: str, force_file: Optional[bool] = False) -> bool:
+        if self.mode == 'repl' and not force_file:
+            if db.get(key) is None:
                 return False
-            raise
-        if self.party is not party or self.party.id != party_id:
-            return False
-        captain_id = party_data.get('captain_id')
-        if captain_id is None:
-            return False
-        leader = party.get_member(captain_id)
-        if leader is None and captain_id == self.user.id:
-            leader = party.me
-        if leader is None:
-            return False
-        party._update_roles(leader)
-        return party.me.leader
+        else:
+            if not os.path.isfile(f'{key}.json'):
+                return False
+        return True
 
-    async def promote_member(self, member: rebootpy.PartyMember,
-                             message: Optional[MyMessage] = None) -> Optional[Exception]:
-        try:
-            if not await self.ensure_party_leader():
-                raise rebootpy.Forbidden('You must be the party leader to perform this action')
-            await member.promote()
-        except rebootpy.Forbidden as e:
-            self.debug_print_exception(e)
-            text = self.l('not_a_party_leader')
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except rebootpy.PartyError as e:
-            self.debug_print_exception(e)
-            text = self.l('already_party_leader')
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-        except Exception as e:
-            self.print_exception(e)
-            text = self.l(
-                'error_while_promoting_leader',
-                self.name(member)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
+    def remove(self, key: str, force_file: Optional[bool] = False) -> None:
+        if self.mode == 'repl' and not force_file:
+            try:
+                del db[key]
+            except KeyError as e:
+                raise FileNotFoundError from e
+        else:
+            os.remove(f'{key}.json')
 
-    async def kick_member(self, member: rebootpy.PartyMember,
-                          message: Optional[MyMessage] = None) -> Optional[Exception]:
-        try:
-            if not await self.ensure_party_leader():
-                raise rebootpy.Forbidden('You must be the party leader to perform this action')
+    async def aremove(self, key: str, force_file: Optional[bool] = False) -> None:
+        if self.mode == 'repl' and not force_file:
+            try:
+                del db[key]
+            except KeyError as e:
+                raise FileNotFoundError from e
+        else:
+            await aremove(f'{key}.json')
 
-            party = self.party
-            party_id = party.id
-            member_id = member.id
+    def rename(self, key_src: str, key_dst: str, force_file: Optional[bool] = False) -> None:
+        if self.mode == 'repl' and not force_file:
+            try:
+                db[key_dst] = db[key_src]
+                del db[key_src]
+            except KeyError as e:
+                raise FileNotFoundError from e
+        else:
+            os.rename(f'{key_src}.json', f'{key_dst}.json')
 
-            if member_id == self.user.id:
-                raise rebootpy.PartyError("You can't kick yourself")
-
-            if (self.is_creating_party() or member.party is not party
-                    or party.get_member(member_id) is None):
-                raise RuntimeError(self.l('error_while_kicking_member', self.name(member)))
-
-            epic_party_id = getattr(party, 'epic_party_id', None)
-            await member.kick()
-
-            if epic_party_id:
-                return None
-
-            for attempt in range(5):
-                if self.party is not party or self.party.id != party_id:
-                    raise RuntimeError(self.l('error_while_kicking_member', self.name(member)))
-
-                data = await self.http.party_lookup(party_id)
-                members = data.get('members')
-                if not isinstance(members, list):
-                    raise RuntimeError(self.l('error_while_kicking_member', self.name(member)))
-
-                if not any(
-                    m.get('account_id', m.get('accountId')) == member_id
-                    for m in members
-                ):
-                    return None
-
-                if attempt < 4:
-                    await asyncio.sleep(0.4)
-
-            raise RuntimeError(self.l('error_while_kicking_member', self.name(member)))
-        except rebootpy.Forbidden as e:
-            self.debug_print_exception(e)
-            text = self.l('not_a_party_leader')
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
+    def load_json(self, key: str, force_file: Optional[bool] = False) -> Union[dict, list]:
+        if self.mode == 'repl' and not force_file:
+            data = db[key]['value']
+            if isinstance(data, str):
+                return json.loads(db[key]['value'])
+            return data
+        else:
+            try:
+                with open(f'{key}.json', encoding='utf-8') as f:
+                    data = f.read()
+            except UnicodeDecodeError:
                 try:
-                    await message.reply(text)
-                except rebootpy.ChatError as reply_error:
-                    self.debug_print_exception(reply_error)
-            return e
-        except rebootpy.PartyError as e:
-            self.debug_print_exception(e)
-            text = self.l('cant_kick_myself')
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
+                    with open(f'{key}.json', encoding='utf-8-sig') as f:
+                        data = f.read()
+                except UnicodeDecodeError:
+                    with open(f'{key}.json', encoding='shift_jis') as f:
+                        data = f.read()
+            return json.loads(data)
+
+    async def aload_json(self, key: str, force_file: Optional[bool] = False) -> Union[dict, list]:
+        if self.mode == 'repl' and not force_file:
+            data = db[key]['value']
+            if isinstance(data, str):
+                return json.loads(db[key]['value'])
+            return data
+        else:
+            try:
+                async with aopen(f'{key}.json', encoding='utf-8') as f:
+                    data = await f.read()
+            except UnicodeDecodeError:
                 try:
-                    await message.reply(text)
-                except rebootpy.ChatError as reply_error:
-                    self.debug_print_exception(reply_error)
-            return e
-        except Exception as e:
-            self.print_exception(e)
-            text = self.l(
-                'error_while_kicking_member',
-                self.name(member)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                try:
-                    await message.reply(text)
-                except rebootpy.ChatError as reply_error:
-                    self.debug_print_exception(reply_error)
-            return e
+                    async with aopen(f'{key}.json', encoding='utf-8-sig') as f:
+                        data = await f.read()
+                except UnicodeDecodeError:
+                    async with aopen(f'{key}.json', encoding='shift_jis') as f:
+                        data = await f.read()
+            return json.loads(data)
 
+    def save_json(self, key: str, value: Union[dict, list],
+                  force_file: Optional[bool] = False,
+                  compact: Optional[bool] = False) -> None:
+        if key == 'config' and isinstance(value, dict):
+            value = value.copy()
+            if isinstance(value.get('discord'), dict):
+                value['discord'] = value['discord'].copy()
+                status_type = value['discord'].get('status_type')
+                if hasattr(status_type, 'name'):
+                    value['discord']['status_type'] = status_type.name.lower()
+            if isinstance(value.get('clients'), list):
+                value['clients'] = value['clients'].copy()
+                for index, client_config in enumerate(value['clients']):
+                    if isinstance(client_config, dict) and isinstance(client_config.get('discord'), dict):
+                        status_type = client_config['discord'].get('status_type')
+                        if hasattr(status_type, 'name'):
+                            client_config = client_config.copy()
+                            client_config['discord'] = client_config['discord'].copy()
+                            client_config['discord']['status_type'] = status_type.name.lower()
+                            value['clients'][index] = client_config
+        if self.mode == 'repl' and not force_file:
+            db[key] = {
+                'last_edited': self.utcnow(),
+                'value': json.dumps(
+                    value,
+                    ensure_ascii=False,
+                    cls=MyJSONEncoder
+                )
+            }
+        else:
+            with open(f'{key}.json', 'w', encoding='utf-8') as f:
+                if compact:
+                    json.dump(
+                        value,
+                        f,
+                        ensure_ascii=False,
+                        cls=MyJSONEncoder
+                    )
+                else:
+                    json.dump(
+                        value,
+                        f,
+                        indent=4,
+                        ensure_ascii=False,
+                        cls=MyJSONEncoder
+                    )
 
-    async def hide_member(self, member: rebootpy.PartyMember,
-                          message: Optional[str] = None) -> Optional[Exception]:
-        try:
-            await self.party.hide(member)
-        except Exception as e:
-            self.print_exception(e)
-            text = self.l(
-                'error_while_hiding_member',
-                self.name(member)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
+    def dumps(self, data: Union[dict, list]) -> str:
+        return json.dumps(
+            data,
+            ensure_ascii=False,
+            cls=MyJSONEncoder
+        )
 
-    async def show_member(self, member: rebootpy.PartyMember,
-                          message: Optional[str] = None) -> Optional[Exception]:
-        try:
-            await self.party.show(member)
-        except Exception as e:
-            self.print_exception(e)
-            text = self.l(
-                'error_while_showing_member',
-                self.name(member)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
+    def get_last_edited(self, key: str, force_file: Optional[bool] = False) -> datetime.datetime:
+        if self.mode == 'repl' and not force_file:
+            return datetime.datetime.fromisoformat(db[key]['last_edited'])
+        else:
+            stat = os.stat(f'{key}.json')
+            return datetime.datetime.fromtimestamp(stat.st_mtime)
 
-    async def swap_member(self, member: rebootpy.PartyMember,
-                          message: Optional[str] = None) -> Optional[Exception]:
-        try:
-            await member.swap_position()
-        except Exception as e:
-            self.print_exception(e)
-            text = self.l(
-                'error_while_swapping_member',
-                self.name(member)
-            )
-            self.send(
-                text,
-                add_p=self.time,
-                file=sys.stderr
-            )
-            if message is not None:
-                await message.reply(text)
-            return e
-
-
-    @property
-    def owner(self) -> list:
-        return list(self._owner.values())
-
-    def is_owner(self, user_id: str) -> bool:
-        return self._owner.get(user_id) is not None
-
-    @property
-    def whitelist(self) -> list:
-        return list(self._whitelist.values())
-
-    def is_whitelist(self, user_id: str) -> bool:
-        return self._whitelist.get(user_id) is not None
-
-    @property
-    def blacklist(self) -> list:
-        return list(self._blacklist.values())
-
-    def is_blacklist(self, user_id: str) -> bool:
-        return self._blacklist.get(user_id) is not None
-
-    @property
-    def botlist(self) -> list:
-        return self.bot.loaded_client_ids + list(self._botlist.values())
-
-    def is_bot(self, user_id: str) -> bool:
-        if user_id in self.bot.loaded_client_ids:
-            return True
-        if self._botlist.get(user_id) is not None:
+    def is_not_edited_for(self, key: str, td: datetime.timedelta, force_file: Optional[bool] = False) -> bool:
+        last_edited = self.get_last_edited(key, force_file=force_file)
+        if last_edited < (datetime.datetime.utcnow() - td):
             return True
         return False
 
-    @property
-    def invitelist(self) -> list:
-        return list(self._invitelist.values())
-
-    def is_invitelist(self, user_id: str) -> bool:
-        return self._invitelist.get(user_id) is not None
-
-    def get_user_type(self, user_id: Optional[str]) -> str:
-        if self.is_owner(user_id):
-            return 'owner'
-        elif self.is_whitelist(user_id):
-            return 'whitelist'
-        elif self.is_blacklist(user_id):
-            return 'blacklist'
-        elif self.is_bot(user_id):
-            return 'bot'
-        elif user_id is None or len(user_id) == auth.id_len:
-            return 'owner'
-        return 'user'
-
-    def is_for(self, config_key: str, user_type: str, fortnite: Optional[bool] = True) -> bool:
-        if fortnite:
-            config = self.config['fortnite'][config_key]
-        else:
-            config = self.config[config_key]
-        if config is None:
-            return False
-        return user_type in config
-
-    def is_outfit_mimic_for(self, user_type: str) -> bool:
-        return self.is_for('outfit_mimic_for', user_type)
-
-    def is_outfit_lock_for(self, user_type: str) -> bool:
-        return self.is_for('outfit_lock_for', user_type)
-
-    def is_backpack_mimic_for(self, user_type: str) -> bool:
-        return self.is_for('backpack_mimic_for', user_type)
-
-    def is_backpack_lock_for(self, user_type: str) -> bool:
-        return self.is_for('backpack_lock_for', user_type)
-
-    def is_pickaxe_mimic_for(self, user_type: str) -> bool:
-        return self.is_for('pickaxe_mimic_for', user_type)
-
-    def is_pickaxe_lock_for(self, user_type: str) -> bool:
-        return self.is_for('pickaxe_lock_for', user_type)
-
-    def is_emote_mimic_for(self, user_type: str) -> bool:
-        return self.is_for('emote_mimic_for', user_type)
-
-    def is_emote_lock_for(self, user_type: str) -> bool:
-        return self.is_for('emote_lock_for', user_type)
-
-    def is_ng_platform_for(self, user_type: str) -> bool:
-        return self.is_for('ng_platform_for', user_type)
-
-    def is_ng_name_for(self, user_type: str) -> bool:
-        return self.is_for('ng_name_for', user_type)
-
-    def is_accept_invite_for(self, user_type: str) -> bool:
-        return self.is_for('accept_invite_for', user_type)
-
-    def is_decline_invite_when(self, user_type: str) -> bool:
-        return self.is_for('decline_invite_when', user_type)
-
-    def is_invite_interval_for(self, user_type: str) -> bool:
-        return self.is_for('invite_interval_for', user_type)
-
-    def is_accept_friend_for(self, user_type: str) -> bool:
-        return self.is_for('accept_friend_for', user_type)
-
-    def is_whisper_enable_for(self, user_type: str) -> bool:
-        return self.is_for('whisper_enable_for', user_type)
-
-    def is_party_chat_enable_for(self, user_type: str) -> bool:
-        return self.is_for('party_chat_enable_for', user_type)
-
-    def is_accept_join_for(self, user_type: str) -> bool:
-        return self.is_for('accept_join_for', user_type)
-
-    def is_chat_max_for(self, user_type: str) -> bool:
-        return self.is_for('chat_max_for', user_type)
-
-    def is_hide_for(self, user_type: str) -> bool:
-        return self.is_for('hide_for', user_type)
-
-    def is_ng_word_for(self, user_type: str) -> bool:
-        return self.is_for('ng_word_for', user_type, fortnite=False)
-
-    async def get_user_operation_func(self, config_key: str, user_id: str, fortnite: Optional[bool] = True) -> List[Callable]:
-        if fortnite:
-            config = self.config['fortnite'][config_key]
-        else:
-            config = self.config[config_key]
-
-        user = await self.fetch_user(user_id, cache=True)
-        if user is None:
-            return []
-
-        is_leader = getattr(getattr(getattr(self, 'party', None), 'me', None), 'leader', False)
-
-        functions = []
-        if config:
-            for operation in config:
-                if operation == 'kick':
-                    if getattr(self, 'party', None) is None or not is_leader:
-                        continue
-                    member = self.party.get_member(user.id)
-                    if member is None:
-                        continue
-                    functions.append(member.kick)
-                elif operation == 'remove':
-                    friend = self.get_friend(user.id)
-                    if friend is None:
-                        continue
-                    functions.append(friend.remove)
-                elif operation == 'block':
-                    if user is None:
-                        continue
-                    functions.append(user.block)
-                elif operation == 'blacklist':
-                    functions.append(partial(self.add_to_blacklist, user=user))
-
-        return functions
-
-    def get_ng_platform_operation(self, user_id: str) -> Awaitable:
-        return self.get_user_operation_func('ng_platform_operation', user_id)
-
-    def get_ng_name_operation(self, user_id: str) -> Awaitable:
-        return self.get_user_operation_func('ng_name_operation', user_id)
-
-    def get_permission_command_operation(self, user_id: str) -> Awaitable:
-        return self.get_user_operation_func('permission_command_operation', user_id)
-
-    def get_chat_max_operation(self, user_id: str) -> Awaitable:
-        return self.get_user_operation_func('chat_max_operation', user_id)
-
-    def get_blacklist_operation(self, user_id: str) -> Awaitable:
-        return self.get_user_operation_func('blacklist_operation', user_id)
-
-    def get_botlist_operation(self, user_id: str) -> Awaitable:
-        return self.get_user_operation_func('botlist_operation', user_id)
-
-    def get_ng_word_operation(self, user_id: str) -> Awaitable:
-        return self.get_user_operation_func('ng_word_operation', user_id, fortnite=False)
-
-    def get_user_str(self, user: Type[rebootpy.user.UserBase]) -> str:
-        return ('<User id={0.id!r} display_name={0.display_name!r} '
-                'external_auths={1!r}>'.format(
-                    user,
-                    [self.get_external_auth_str(auth)
-                        for auth in user.external_auths]
-                ))
-
-    def get_external_auth_str(self, external_auth: rebootpy.ExternalAuth) -> str:
-        return ('<ExternalAuth external_id={0.external_id!r} '
-                'external_display_name={0.external_display_name!r} '
-                'type={0.type!r}>'.format(external_auth))
-
-    def get_config_user_id(self, text: str) -> Optional[str]:
-        if text is None:
-            return None
-        match = self.config_user_pattern.match(text)
-        if match is None:
-            return None
-        return match.group('id')
-
-    def add_to_blacklist(self, user: rebootpy.User) -> None:
-        if user.id not in self._blacklist:
-            self.config['fortnite']['blacklist'].append(self.get_user_str(user))
-            self._blacklist[user.id] = user
-
-    def get_config_item_path(self, text: str) -> str:
-        return self.bot.get_config_item_path(text)
-
-    def get_config_playlist_id(self, text: str) -> str:
-        return self.bot.get_config_playlist_id(text)
-
-    def get_config_variant(self, text: str) -> str:
-        return self.bot.get_config_variant(text)
-
-    @property
-    def party_id(self) -> Optional[str]:
-        return getattr(getattr(self, 'party', None), 'id', None)
-
-    @staticmethod
-    def _presence_is_online(presence) -> bool:
-        if presence is None:
-            return False
-        raw = getattr(presence, 'raw', None)
-        if isinstance(raw, dict):
-            status = raw.get('status')
-            if isinstance(status, str):
-                return status.lower() not in ('offline', 'unavailable', 'invisible')
-        available = getattr(presence, 'available', None)
-        if isinstance(available, bool):
-            return available
-        away = getattr(presence, 'away', None)
-        if away is not None:
-            value = getattr(away, 'value', away)
-            if isinstance(value, str):
-                return value.lower() not in ('offline', 'unavailable', 'invisible')
-        return True
-
-    def _friend_is_online(self, friend) -> bool:
-        try:
-            presence = getattr(friend, 'last_presence', None)
-        except (AttributeError, TypeError):
-            return False
-        return self._presence_is_online(presence)
-
-    @property
-    def variables(self) -> dict:
-        user = getattr(self, 'user', None)
-        party = getattr(self, 'party', None)
-        uptime = (datetime.datetime.now() - self.booted_at) if self.booted_at is not None else None
-        if uptime is not None:
-            d, h, m, s = self.bot.convert_td(uptime)
-        else:
-            d = h = m = s = None
-        online_friends = [f for f in self.friends if self._friend_is_online(f)]
-        offline_friends = [f for f in self.friends if not self._friend_is_online(f)]
-        return {
-            **globals(),
-            'self': self,
-            'client': self,
-            'discord_bot': self.discord_client,
-            'party': party,
-            'party_id': getattr(party, 'id', None),
-            'party_size': getattr(party, 'member_count', None),
-            'party_max_size': getattr(party, 'config', {}).get('max_size'),
-            'friends': self.friends,
-            'friend_count': len(self.friends),
-            'online_friend_count': len(online_friends),
-            'online_friends': online_friends,
-            'offline_friends': offline_friends,
-            'offline_friend_count': len(offline_friends),
-            'pending_friends': self.pending_friends,
-            'pending_count': len(self.pending_friends),
-            'incoming_pending_friends': self.incoming_pending_friends,
-            'incoming_pending_count': len(self.incoming_pending_friends),
-            'outgoing_pending_friends': self.outgoing_pending_friends,
-            'outgoing_pending_count': len(self.outgoing_pending_friends),
-            'blocked_users': self.blocked_users,
-            'block_count': len(self.blocked_users),
-            'display_name': getattr(user, 'display_name', None),
-            'account_id': getattr(user, 'id', None),
-            'uptime': uptime,
-            'uptime_days': d,
-            'uptime_hours': h,
-            'uptime_minutes': m,
-            'uptime_seconds': s,
-            'owner': self.owner,
-            'whitelist': self.whitelist,
-            'blacklist': self.blacklist,
-            'botlist': self.botlist,
-            'invitelist': self.invitelist
-        }
-
-    @property
-    def variables_without_self(self) -> dict:
-        var = self.variables
-        var.pop('self')
-        return var
-
-    def convert_td(self, td: datetime.timedelta) -> Tuple[int, int, int, int]:
-        return self.bot.convert_td(td)
-
-    def eval_format(self, text: str, variables: dict) -> str:
-        return self.bot.eval_format(text, variables)
-
-    def get_list_index(self, data: list, index: int, default: Optional[str] = None) -> Any:
-        return self.bot.get_list_index(data, index, default)
-
-    def get_dict_key(self, data: dict, keys: list,
-                     func: Optional[Callable] = None) -> Any:
-        return self.bot.get_dict_key(data, keys, func)
-
-    def get_dict_key_default(self, data: dict, keys: list, default: Any,
-                             func: Optional[Callable] = None) -> Any:
-        return self.bot.get_dict_key_default(data, keys, default, func)
-
-    def cleanup_channel_name(self, text: str) -> str:
-        return self.bot.cleanup_channel_name(text)
-
     def l(self, key: str, *args: tuple, default: Optional[str] = '', **kwargs: dict) -> LocalizedText:
-        return LocalizedText(self.bot, ['client', key], default, *args, **kwargs)
+        return LocalizedText(self, ['main', key], default, *args, **kwargs)
 
     def send(self, content: Any,
              user_name: Optional[str] = None,
@@ -1898,7 +854,7 @@ class Client(rebootpy.Client):
         add_d = (add_d if isinstance(add_d, list) else [add_d or (lambda x: x)])
         if file == sys.stderr:
             add_d.append(self.discord_error)
-        if not self.config['no_logs']:
+        if not self.config['no_logs'] if self.config else True:
             text = content
             for func in add_p:
                 text = func(text)
@@ -1906,2633 +862,1987 @@ class Client(rebootpy.Client):
 
         if self.webhook:
             content = discord.utils.escape_markdown(content)
-            name = user_name or self.user.display_name
+            name = user_name or 'Fortnite-LobbyBot'
             text = content
             for func in add_d:
                 text = func(text)
             self.webhook.send(text, name)
 
-    def now(self) -> str:
-        return self.bot.now()
-
     def time(self, text: str) -> str:
-        return f'[{self.now()}] [{self.user.display_name}] {text}'
-
-    def time_party(self, text: str, name: Optional[str] = None) -> str:
-        name = name or self.user.display_name
-        if getattr(self, 'party', None) is None:
-            return self.time(text)
-        else:
-            if self.config['loglevel'] == 'normal':
-                return (f'[{self.now()}] [{self.l("party")}] '
-                        f'[{name}] {text}')
-            else:
-                return (f'[{self.now()}] [{self.l("party")}/{self.party.id}] '
-                        f'[{name}] {text}')
-
-    def discord_party(self, text: str, name: Optional[str] = None) -> str:
-        name = name or self.user.display_name
-        if getattr(self, 'party', None) is None:
-            return self.time(text)
-        else:
-            if self.config['loglevel'] == 'normal':
-                return (f'[{self.l("party")}] '
-                        f'[{name}] {text}')
-            else:
-                return (f'[{self.l("party")}/{self.party.id}] '
-                        f'[{name}] {text}')
+        return f'[{self.now()}] {text}'
 
     def discord_error(self, text: str) -> str:
-        return self.bot.discord_error(text)
+        texts = []
+        for line in text.split('\n'):
+            texts.append(f'> {line}')
+        return '\n'.join(texts)
 
     def debug_message(self, text: str) -> str:
-        return self.bot.debug_message(text)
-
-    def name(self, user: Optional[rebootpy.User] = None, *, force_info: Optional[bool] = False) -> str:
-        user = user or self.user
-        if self.config['loglevel'] == 'normal' and not force_info:
-            return user.display_name
-        else:
-            append = ''
-            if getattr(user, 'platform', None) is not None:
-                if getattr(user, 'input', None) is not None:
-                    append += f' [{self.platform_to_str(user.platform)}/{user.input}]'
-                else:
-                    append += f' [{self.platform_to_str(user.platform)}]'
-            elif getattr(user, 'input', None) is not None:
-                append += f' [{user.input}]'
-            if getattr(user, 'nickname', None) is None:
-                return '{0.display_name} / {0.id}{1}'.format(user, append)
-            else:
-                return '{0.nickname}({0.display_name}) / {0.id}{1}'.format(user, append)
-
-    def localized_cosmetic(self, item_id: str) -> Optional[dict]:
-        lang = self.config.get('lang') or self.bot.config.get('lang') or 'en'
-        item_dir = Path(getattr(self.bot, 'item_dir', 'item'))
-        result = {}
-        for language in dict.fromkeys(('en', lang)):
-            data_path = item_dir / f'items_{language}.json'
-            try:
-                with data_path.open('r', encoding='utf-8') as file:
-                    data = json.load(file)
-                items = data.get('items', {})
-                if not isinstance(items, dict):
-                    continue
-                cosmetic = items.get(item_id.casefold())
-                if cosmetic is None:
-                    cosmetic = next((value for value in items.values()
-                                     if isinstance(value, dict) and str(value.get('id', '')).casefold() == item_id.casefold()), None)
-                if not isinstance(cosmetic, dict):
-                    continue
-                if cosmetic.get('name'):
-                    result['name'] = cosmetic['name']
-                if cosmetic.get('id'):
-                    result['id'] = cosmetic['id']
-                if isinstance(cosmetic.get('type'), dict):
-                    result.setdefault('type', {}).update({
-                        key: value for key, value in cosmetic['type'].items()
-                        if value is not None
-                    })
-            except (OSError, ValueError, TypeError, AttributeError):
-                continue
-        return result or None
-
-    def name_cosmetic(self, item: dict) -> str:
-        if self.config['loglevel'] == 'normal':
-            return item['name']
-        else:
-            return f'{item["name"]} | {item["id"]}'
+        return f'```\n{text}\n```'
 
     def format_exception(self, exc: Optional[Exception] = None) -> str:
-        return self.bot.print_exception(exc)
+        if exc is not None:
+            return ''.join(list(traceback.TracebackException.from_exception(exc).format()))
+        return traceback.format_exc()
 
     def print_exception(self, exc: Optional[Exception] = None) -> None:
-        return self.bot.print_exception(exc)
+        if exc is not None:
+            self.send(
+                ''.join(['Ignoring exception\n']
+                        + list(traceback.TracebackException.from_exception(exc).format())),
+                file=sys.stderr
+            )
+        else:
+            self.send(
+                traceback.format_exc(),
+                file=sys.stderr
+            )
 
     def debug_print_exception(self, exc: Optional[Exception] = None) -> None:
-        return self.bot.debug_print_exception(exc)
+        if self.config is not None and self.config['loglevel'] == 'debug':
+            self.print_exception(exc)
 
-    def section(self, member: Optional[rebootpy.PartyMember] = None) -> int:
-        member = member or self.party.me
-        base = member.meta.get_prop('Default:FrontendEmote_j')
-        return base['FrontendEmote']['emoteSection']
+    def now(self) -> str:
+        return datetime.datetime.now().strftime('%H:%M:%S')
 
-    def asset(self, item: str,
-              member: Optional[rebootpy.PartyMember] = None) -> Optional[str]:
-        member = member or self.party.me
-        p = self.ASSET_CONVERTER.get(item)
-        if p is None or member is None:
-            return None
-        return p.fget(member)
+    def utcnow(self) -> str:
+        return datetime.datetime.utcnow().strftime('%H:%M:%S')
 
-    def variants(self, item: str,
-                 member: Optional[rebootpy.PartyMember] = None) -> list:
-        member = member or self.party.me
-        p = self.VARIANTS_CONVERTER.get(item)
-        if p is None or member is None:
-            return []
-        return p.fget(member)
+    def strftime(self, dt: datetime.datetime) -> str:
+        dt = dt.astimezone(get_localzone())
+        if dt.hour >= 12 and self.config['lang'] == 'en':
+            dt -= datetime.timedelta(hours=12)
+            return f"{dt.strftime('%H:%M PM')}"
+        return f"{dt.strftime('%H:%M')}"
 
-    def platform_to_str(self, platform: rebootpy.Platform) -> str:
-        return self.PLATFORM_CONVERTER.get(platform)
+    def str_to_bool(self, text: str) -> bool:
+        if text.lower() == 'true':
+            return True
+        elif text.lower() == 'false':
+            return False
+        raise ValueError(f"{text!r} does not match to any of True, False")
 
-    def find_users(self, user: str, *,
-                   mode: FindUserMode,
-                   method: FindUserMatchMethod,
-                   users: List[rebootpy.User] = None,
-                   me: Optional[rebootpy.User] = None,
-                   ) -> List[rebootpy.User]:
-        if me is not None and user in self.commands['me']:
-            return [me]
+    def get_list_index(self, data: list, index: int, default: Optional[Any] = None) -> Any:
+        return data[index] if data[index:index + 1] else default
 
-        if mode is FindUserMode.NAME_ID:
-            name_users = self.find_users(
-                user,
-                users=users,
-                mode=FindUserMode.DISPLAY_NAME,
-                method=method
-            )
-            id_users = self.find_users(
-                user,
-                users=users,
-                mode=FindUserMode.ID,
-                method=method
-            )
-            name_users += [u for u in id_users if u not in name_users]
-            return name_users
-        if self.config['case_insensitive']:
-            user = jaconv.kata2hira(user.casefold())
-        if self.config['convert_kanji']:
-            user = self.bot.converter.do(user)
+    def eval_format(self, text: str, variables: dict) -> str:
+        return self.formatter.format(text, **variables)
 
-        if users is None:
-            users = self._caches.values()
-        _users = []
-        for u in users:
-            if self.get_as_user(u) in _users:
-                continue
-            user_name = u.display_name
-            if self.config['case_insensitive']:
-                user_name = jaconv.kata2hira(user_name.casefold())
-            if self.config['convert_kanji']:
-                user_name = self.bot.converter.do(user_name)
+    def eval_dict(self, data: dict, keys: list) -> str:
+        text = ''
+        for key in keys:
+            text += f"[{repr(key)}]"
+        return text
 
-            if method is FindUserMatchMethod.FULL:
-                if mode is FindUserMode.DISPLAY_NAME:
-                    if u.display_name == user:
-                        _users.append(self.get_as_user(u))
-                elif mode is FindUserMode.ID:
-                    if u.id == user:
-                        _users.append(self.get_as_user(u))
+    def get_dict_key(self, data: dict, keys: list,
+                     func: Optional[Callable] = None) -> Any:
+        func = func or (lambda x: x)
+        text = self.eval_dict(data, keys)
+        return func(eval(f'data{text}'))
 
-            elif method is FindUserMatchMethod.CONTAINS:
-                if mode is FindUserMode.DISPLAY_NAME:
-                    if user in user_name:
-                        _users.append(self.get_as_user(u))
-                elif mode is FindUserMode.ID:
-                    if user in u.id:
-                        _users.append(self.get_as_user(u))
+    def set_dict_key(self, data: dict, keys: list, value: Any,
+                     func: Optional[Callable] = None) -> None:
+        func = func or (lambda x: x)
+        text = self.eval_dict(data, keys)
+        exec(f'data{text} = func(value)')
 
-            elif method is FindUserMatchMethod.STARTS:
-                if mode is FindUserMode.DISPLAY_NAME:
-                    if user_name.startswith(user):
-                        _users.append(self.get_as_user(u))
-                elif mode is FindUserMode.ID:
-                    if u.id.startswith(user):
-                        _users.append(self.get_as_user(u))
+    def eval_dict_default(self, data: dict, keys: list) -> Tuple[str, str]:
+        text = ''
+        text2 = ''
+        for nest, key in enumerate(keys, 1):
+            text += f"[{repr(key)}]"
+            if nest == len(keys):
+                if isinstance(key, str):
+                    text2 += f".get('{key}', default)"
+                else:
+                    text2 = f"self.get_list_index(data{text2}, key, default)"
+            else:
+                text2 += f"[{repr(key)}]"
+        return text, text2
 
-            elif method is FindUserMatchMethod.ENDS:
-                if mode is FindUserMode.DISPLAY_NAME:
-                    if user_name.endswith(user):
-                        _users.append(self.get_as_user(u))
-                elif mode is FindUserMode.ID:
-                    if u.id.endswith(user):
-                        _users.append(self.get_as_user(u))
-        return _users
-
-    async def aexec(self, body: str, variables: dict) -> Optional[bool]:
-        flag = False
-        for line in body.split('\n'):
-            match = self.return_pattern.fullmatch(line)
-            if match is not None:
-                flag = True
-                break
+    def get_dict_key_default(self, data: dict, keys: list, default: Any,
+                             func: Optional[Callable] = None) -> Any:
+        func = func or (lambda x: x)
+        _, text2 = self.eval_dict_default(data, keys)
         try:
-            _, o, _ = await self.bot.aexec(body, variables)
-            print(o)
-            if flag:
-                return False
-        except Exception as e:
-            def cleanup(code_context):
-                return ''.join([i.strip('\n ') for i in code_context])
+            value = eval(f'data{text2}')
+        except (TypeError, KeyError):
+            value = default
+        return func(value)
 
-            self.bot.send(
-                ('Ignoring exception\n'
-                 f'body: {body}\n'
-                 'Traceback\n'
-                 + '\n'.join([(f'  File "{stack.filename}", line {stack.lineno}, in {stack.function}'
-                               + (f'\n    {cleanup(stack.code_context)}' if stack.code_context else ''))
-                              for stack in reversed(inspect.stack()[1:])])
-                 + f'{e.__class__.__name__}: {e}'),
+    def set_dict_key_default(self, data: dict, keys: list, default: Any,
+                             func: Optional[Callable] = None) -> None:
+        func = func or (lambda x: x)
+        text, text2 = self.eval_dict_default(data, keys)
+        try:
+            value = eval(f'data{text2}')  # noqa
+        except ValueError:
+            value = default  # noqa
+        exec(f'data{text} = func(value)')
+
+    def load_config(self) -> Optional[Tuple[dict, list]]:
+        try:
+            config = self.load_json('config')
+        except (json.decoder.JSONDecodeError, UnicodeDecodeError) as e:
+            self.send(
+                (f'{self.format_exception(e)}\n{e}\n'
+                 + self.l(
+                     'load_failed_json',
+                     'config',
+                     default=(
+                         "'{0}' ファイルの読み込みに失敗しました。正しく書き込めているか確認してください\n"
+                         "Failed to load '{0}' file. Make sure you wrote correctly"
+                     )
+                 )),
+                file=sys.stderr
+            )
+            return None, None
+        except FileNotFoundError as e:
+            self.send(
+                (f'{self.format_exception(e)}\n{e}\n'
+                 + self.l(
+                     'load_failed_not_found',
+                     'config',
+                     default=(
+                         "'{0}' ファイルが存在しません\n"
+                         "'{0}' file does not exist"
+                     )
+                 )),
+                file=sys.stderr
+            )
+            return None, None
+        self.set_dict_key_default(config, ['clients'], [])
+        self.set_dict_key_default(config, ['web'], {})
+        self.set_dict_key_default(config, ['web', 'enabled'], True)
+        self.set_dict_key_default(config, ['web', 'ip'], '{ip}')
+        self.set_dict_key_default(config, ['web', 'port'], 8000)
+        self.set_dict_key_default(config, ['check_update_on_startup'], True)
+        self.set_dict_key_default(config, ['lang'], 'en')
+        self.set_dict_key_default(config, ['api'], 'Fortnite-API')
+        self.set_dict_key_default(config, ['api_key'], None)
+        self.set_dict_key_default(config, ['discord_log'], None)
+        self.set_dict_key_default(config, ['loglevel'], 'normal')
+        self.set_dict_key_default(config, ['no_logs'], 'normal')
+        self.set_dict_key_default(config, ['debug'], False)
+        self.set_dict_key_default(config, ['status'], 0)
+
+        if self.mode != 'pc':
+            replace = '0.0.0.0'
+        else:
+            replace = 'localhost'
+        config['web']['ip'] = config['web']['ip'].format(ip=replace)
+
+        for client_config in config['clients']:
+            if isinstance(client_config, dict) and isinstance(client_config.get('fortnite'), dict):
+                client_config['fortnite'].setdefault('crowns', 0)
+
+        error_config = []
+        self.tag_check(config, error_config, '', self.config_tags)
+        if config['loglevel'] == 'debug':
+            self.send(json.dumps(config, indent=4, ensure_ascii=False),
+                      color=yellow, add_d=lambda x: f'{self.debug_message(x)}\n')
+        self.save_json('config', config)
+        if config['api'] == 'FortniteApi.io' and not config['api_key']:
+            self.send(
+                self.l('api_key_required'),
+                add_p=self.time,
+                file=sys.stderr
+            )
+            error_config.append("['api_key']")
+
+        return config, error_config
+
+    def load_localize(self, lang: str) -> Optional[dict]:
+        try:
+            localize = self.load_json(f'{self.lang_dir}/{lang}', force_file=True)
+        except (json.decoder.JSONDecodeError, UnicodeDecodeError) as e:
+            self.send(
+                (f'{self.format_exception(e)}\n{e}\n'
+                 + self.l(
+                     'load_failed_json',
+                     f'{self.lang_dir}/{lang}',
+                     default=(
+                         "'{0}' ファイルの読み込みに失敗しました。正しく書き込めているか確認してください\n"
+                         "Failed to load '{0}' file. Make sure you wrote correctly"
+                     )
+                 )),
                 file=sys.stderr
             )
             return None
-        return True
-
-    async def exec_event(self, event: str, variables: dict) -> None:
-        if self.config['fortnite']['exec'][event]:
-            ret = await self.aexec(
-                '\n'.join(self.config['fortnite']['exec'][event]),
-                variables
+        except FileNotFoundError as e:
+            self.send(
+                (f'{self.format_exception(e)}\n{e}\n'
+                 + self.l(
+                     'load_failed_not_found',
+                     f'{self.lang_dir}/{lang}',
+                     default=(
+                         "'{0}' ファイルが存在しません\n"
+                         "'{0}' file does not exist"
+                     )
+                 )),
+                file=sys.stderr
             )
-            if ret is None:
-                for line in self.config['fortnite']['exec'][event]:
-                    try:
-                        await self.bot.aexec(line, variables)
-                    except Exception as e:
-                        mes = DummyMessage(self, None, content=line, author=DummyUser())
-                        await self.process_command(MyMessage(self, mes), None)
-                        if self.config['loglevel'] == 'debug':
-                            self.send(
-                                mes.result,
-                                color=yellow
-                            )
-            else:
-                return ret
+            return None
+        return localize
 
-    async def update_owner(self) -> None:
-        self._owner = {}
-        if self.config['fortnite']['owner'] is None:
+    def load_commands(self) -> Optional[Tuple[dict, list]]:
+        try:
+            commands = self.load_json('commands')
+        except (json.decoder.JSONDecodeError, UnicodeDecodeError) as e:
+            self.send(
+                (f'{self.format_exception(e)}\n{e}\n'
+                 + self.l(
+                     'load_failed_json',
+                     'commands',
+                     default=(
+                         "'{0}' ファイルの読み込みに失敗しました。正しく書き込めているか確認してください\n"
+                         "Failed to load '{0}' file. Make sure you wrote correctly"
+                     )
+                 )),
+                file=sys.stderr
+            )
+            return None, None
+        except FileNotFoundError as e:
+            self.send(
+                (f'{self.format_exception(e)}\n{e}\n'
+                 + self.l(
+                     'load_failed_not_found',
+                     'commands',
+                     default=(
+                         "'{0}' ファイルが存在しません\n"
+                         "'{0}' file does not exist"
+                     )
+                 )),
+                file=sys.stderr
+            )
+            return None, None
+
+        error_commands = []
+        self.tag_check(commands, error_commands, '', self.commands_tags)
+        if self.config['loglevel'] == 'debug':
+            self.send(json.dumps(commands, indent=4, ensure_ascii=False),
+                      color=yellow, add_d=lambda x: f'{self.debug_message(x)}\n')
+        self.save_json('commands', commands)
+
+        return commands, error_commands
+
+    def load_custom_commands(self) -> Optional[Tuple[dict, list]]:
+        try:
+            custom_commands = self.load_json('custom_commands')
+        except (json.decoder.JSONDecodeError, UnicodeDecodeError) as e:
+            self.send(
+                (f'{self.format_exception(e)}\n{e}\n'
+                 + self.l(
+                     'load_failed_json',
+                     'custom_commands',
+                     default=(
+                         "'{0}' ファイルの読み込みに失敗しました。正しく書き込めているか確認してください\n"
+                         "Failed to load '{0}' file. Make sure you wrote correctly"
+                     )
+                 )),
+                file=sys.stderr
+            )
+            return None, None
+        except FileNotFoundError as e:
+            self.send(
+                (f'{self.format_exception(e)}\n{e}\n'
+                 + self.l(
+                     'load_failed_not_found',
+                     'custom_commands',
+                     default=(
+                         "'{0}' ファイルが存在しません\n"
+                         "'{0}' file does not exist"
+                     )
+                 )),
+                file=sys.stderr
+            )
+            return None, None
+
+        error_custom_commands = []
+        self.tag_check(custom_commands, error_custom_commands, '', self.custom_commands_tags)
+        if self.config['loglevel'] == 'debug':
+            self.send(json.dumps(custom_commands, indent=4, ensure_ascii=False),
+                      color=yellow, add_d=lambda x: f'{self.debug_message(x)}\n')
+        self.save_json('custom_commands', custom_commands)
+
+        return custom_commands, error_custom_commands
+
+    def load_replies(self) -> Optional[Tuple[dict, list]]:
+        try:
+            replies = self.load_json('replies')
+        except (json.decoder.JSONDecodeError, UnicodeDecodeError) as e:
+            self.send(
+                (f'{self.format_exception(e)}\n{e}\n'
+                 + self.l(
+                     'load_failed_json',
+                     'replies',
+                     default=(
+                         "'{0}' ファイルの読み込みに失敗しました。正しく書き込めているか確認してください\n"
+                         "Failed to load '{0}' file. Make sure you wrote correctly"
+                     )
+                 )),
+                file=sys.stderr
+            )
+            return None, None
+        except FileNotFoundError as e:
+            self.send(
+                (f'{self.format_exception(e)}\n{e}\n'
+                 + self.l(
+                     'load_failed_not_found',
+                     'replies',
+                     default=(
+                         "'{0}' ファイルが存在しません\n"
+                         "'{0}' file does not exist"
+                     )
+                 )),
+                file=sys.stderr
+            )
+            return None, None
+
+        error_replies = []
+        self.tag_check(replies, error_replies, '', self.replies_tags)
+        if self.config['loglevel'] == 'debug':
+            self.send(json.dumps(replies, indent=4, ensure_ascii=False),
+                      color=yellow, add_d=lambda x: f'{self.debug_message(x)}\n')
+        self.save_json('replies', replies)
+
+        return replies, error_replies
+
+    def get_select_tag(self, data: list) -> Optional[str]:
+        for tag in data:
+            if isinstance(tag, str) and tag.startswith('select'):
+                return tag
+
+    def get_multiple_select_tag(self, data: list) -> Optional[str]:
+        for tag in data:
+            if isinstance(tag, str) and tag.startswith('multiple_select'):
+                return tag
+
+    def get_config_tag(self, data: list) -> Optional[str]:
+        for tag in data:
+            if isinstance(tag, str) and tag.endswith('_config'):
+                return tag
+
+    def flat_dict(self, data: dict) -> dict:
+        final = {}
+        for key, value in data.items():
+            if isinstance(value, dict):
+                for k, v in self.flat_dict(value).items():
+                    final[f"[{repr(key)}]{k}"] = v
+            elif isinstance(value, list):
+                for num, val in enumerate(value):
+                    if isinstance(val, dict):
+                        for k, v in self.flat_dict(val).items():
+                            final[f"[{repr(key)}][{num}]{k}"] = v
+                    elif isinstance(val, list):
+                        for n, v in enumerate(val):
+                            final[f"[{repr(key)}][{num}][{n}]"] = v
+                    else:
+                        final[f"[{repr(key)}][{num}]"] = val
+
+            else:
+                final[f"[{repr(key)}]"] = value
+        return final
+
+    def tag_check(self, data: dict, error_list: list,
+                  prefix: str, tag_data: dict) -> None:
+        for key, tags in tag_data.items():
+            self.value_check(data, error_list, prefix, key, tags)
+
+    def value_check(self, data: dict, error_list: list,
+                    prefix: str, key: str, tags: list) -> None:
+        try:
+            value = eval(f'data{key}')
+        except Exception:
+            self.send(
+                self.l(
+                    'is_missing',
+                    f'{prefix}{key}',
+                    default=(
+                        "{0} がありません\n"
+                        "{0} is missing"
+                    )
+                ),
+                file=sys.stderr
+            )
+            error_list.append(f'{prefix}{key}')
+        else:
+            select_tag = self.get_select_tag(tags)
+            multiple_select_tag = self.get_multiple_select_tag(tags)
+            config_tag = self.get_config_tag(tags)
+            valid_tags = (tags[0],)
+            if tags[0] is float:
+                valid_tags = (*valid_tags, int)
+            if 'can_be_none' in tags:
+                valid_tags = (*valid_tags, None.__class__)
+                if select_tag is not None:
+                    tag_data = getattr(self, select_tag)
+                    if self.none_data not in tag_data:
+                        tag_data.append(self.none_data)
+                if multiple_select_tag is not None:
+                    tag_data = getattr(self, multiple_select_tag)
+                    if self.none_data not in tag_data:
+                        tag_data.append(self.none_data)
+
+            if not isinstance(value, valid_tags):
+                expected = f'{tags[0].__name__}'
+                if 'can_be_none' in tags:
+                    expected += f', {None.__class__.__name__}'
+                provided = type(value).__name__
+
+                converter = None
+                if tags[0] is bool:
+                    if isinstance(value, str):
+                        converter = 'self.str_to_bool(value)'
+                    else:
+                        converter = 'tags[0](value)'
+                elif tags[0] in [str, int]:
+                    converter = 'tags[0](value)'
+                elif tags[0] is list:
+                    if tags[1] is list:
+                        converter = 'json.loads(value)'
+                    elif tags[1] is str:
+                        if isinstance(value, str):
+                            converter = 'value.split(",")'
+                    elif tags[1] is int:
+                        if isinstance(value, int):
+                            converter = '[value]'
+                        else:
+                            converter = '[int(value)]'
+
+                success = False
+                if converter is not None:
+                    try:
+                        exec(f'data{key} = {converter}')
+                        value = eval(f'data{key}')
+                    except Exception as e:
+                        self.debug_print_exception(e)
+                    else:
+                        success = True
+                if not success:
+                    self.send(
+                        self.l(
+                            'type_mismatch',
+                            f'{prefix}{key}',
+                            expected,
+                            provided,
+                            default=(
+                                "'{0}' 型が一致しません(予想: '{1}' 実際: '{2}')\n"
+                                "'{0}' type mismatch(Expected: '{1}' Provided: '{2}')\n"
+                            )
+                        ),
+                        file=sys.stderr
+                    )
+                    error_list.append(f'{prefix}{key}')
+                else:
+                    self.send(
+                        self.l(
+                            'type_mismatch_fixed',
+                            f'{prefix}{key}',
+                            expected,
+                            provided,
+                            eval(f'data{key}'),
+                            default=(
+                                "'{0}' 型が一致しません(予想: '{1}' 実際: '{2}') -> 修正されました: '{3}'\n"
+                                "'{0}' type mismatch(Expected: '{1}' Provided: '{2}') -> Fixed to: '{3}'\n"
+                            )
+                        ),
+                        color=yellow,
+                        add_d=self.discord_error
+                    )
+
+            if f'{prefix}{key}' not in error_list:
+                if tags[0] is list and value is not None:
+                    try:
+                        exec(f'data{key} = self.cleanup_list(value, "accept_empty" not in tags)')
+                    except Exception as e:
+                        self.debug_print_exception(e)
+                    else:
+                        if config_tag is None:
+                            for num, val in enumerate(value):
+                                tags_ = tags[1:].copy()
+                                if select_tag is not None:
+                                    tags_.remove(select_tag)
+                                if multiple_select_tag is not None:
+                                    tags_.remove(multiple_select_tag)
+                                self.value_check(data, error_list,
+                                                 prefix,
+                                                 f'{key}[{num}]',
+                                                 tags_)
+
+                if select_tag is not None:
+                    values = [
+                        (i['real_value'].lower()
+                            if isinstance(i['real_value'], str) else
+                            i['real_value'])
+                        for i in getattr(self, select_tag)
+                    ]
+                    if (value.lower()
+                            if isinstance(value, str) else
+                            value) not in values:
+                        self.send(
+                            self.l(
+                                'not_in_select',
+                                f'{prefix}{key}',
+                                value,
+                                values,
+                                default=(
+                                    "'{0}' '{1}' は {2} のどれにも一致しません\n"
+                                    "'{0}' '{1}' don't match to any of {2}\n"
+                                )
+                            ),
+                            file=sys.stderr
+                        )
+                        error_list.append(f'{prefix}{key}')
+                    else:
+                        v = CaseInsensitiveDict({i['real_value']: i for i in getattr(self, select_tag)})
+                        exec(f"data{key} = v[value]['real_value']")
+                if multiple_select_tag is not None and value is not None:
+                    values = [
+                        (i['real_value'].lower()
+                            if isinstance(i['real_value'], str) else
+                            i['real_value'])
+                        for i in getattr(self, multiple_select_tag)
+                    ]
+                    for num, val in enumerate(value):
+                        if (val.lower()
+                                if isinstance(val, str) else
+                                val) not in values:
+                            self.send(
+                                self.l(
+                                    'not_in_select',
+                                    f'{prefix}{key}',
+                                    value,
+                                    values,
+                                    default=(
+                                        "'{0}' '{1}' は {2} のどれにも一致しません\n"
+                                        "'{0}' '{1}' don't match to any of {2}\n"
+                                    )
+                                ),
+                                file=sys.stderr
+                            )
+                            error_list.append(f'{prefix}{key}')
+                            break
+                        else:
+                            v = CaseInsensitiveDict({i['real_value']: i for i in getattr(self, multiple_select_tag)})
+                            value[num] = v[val]['real_value']
+
+                func_str = tags[-1]
+                if isinstance(func_str, str) and func_str.startswith('lambda '):
+                    try:
+                        func = eval(func_str, {**globals(), **locals()})
+                    except Exception:
+                        pass
+                    else:
+                        if not func(value):
+                            self.send(
+                                self.l(
+                                    'check_failed',
+                                    f'{prefix}{key}',
+                                    value,
+                                    func_str,
+                                    default=(
+                                        "{0} '{1}' はチェック '{2}' に一致しません\n"
+                                        "{0} '{1}' don't match to check '{2}'\n"
+                                    )
+                                ),
+                                file=sys.stderr
+                            )
+                            error_list.append(f'{prefix}{key}')
+
+                if config_tag is not None:
+                    for num, val in enumerate(value):
+                        self.tag_check(eval(f'data{key}[{num}]'),
+                                       error_list, f'{prefix}{key}[{num}]',
+                                       getattr(self, f'{config_tag}_tags'))
+
+    def cleanup_code(self, content: str) -> str:
+        if content.startswith('```') and content.endswith('```'):
+            return '\n'.join(content.split('\n')[1:-1])
+        return content.strip(' \n')
+
+    def cleanup_list(self, data: list, remove_empty: Optional[bool] = True) -> list:
+        return [d for d in data if d is not None and (d != '' if remove_empty else True)]
+
+    def cleanup_channel_name(self, text: str) -> str:
+        converter = {
+            ' ': '-',
+            '.': '-',
+            ',': '-',
+            '--': '-'
+        }
+        for word, replace in converter.items():
+            text = text.replace(word, replace)
+        return text.lower()
+
+    def convert_backend_type(self, backendType: str) -> str:
+        return self.BACKEND_TO_API_CONVERTER.get(backendType)
+
+    def convert_to_backend_type(self, type: str) -> str:
+        return self.API_TO_BACKEND_CONVERTER.get(type)
+
+    def convert_backend_to_key(self, backendType: str) -> str:
+        return self.BACKEND_TO_KEY_CONVERTER.get(backendType)
+
+    def convert_backend_to_id(self, backendType: str) -> str:
+        return self.BACKEND_TO_ID_CONVERTER.get(backendType)
+
+    def convert_variant(self, variants: list) -> list:
+        if variants is None:
+            return None
+        return [
+            {
+                'name': option.get('name') or option['tag'],
+                'variants': [
+                    {
+                        'c': variant['channel'],
+                        'v': (
+                            option['tag']
+                            if any([option['tag'].startswith(fmt) for fmt in self.VARIANT_FORMATS]) else
+                            f'Color.{option["tag"]}'
+                        ),
+                        'dE': 0
+                    }
+                ]
+            } for variant in variants for option in variant.get('options', [])
+        ]
+
+    def get_item_str(self, item: dict) -> str:
+        return "<Item name='{0[name]}' id='{0[id]}' path='{0[path]}'>".format(
+            item
+        )
+
+    def get_playlist_str(self, playlist: dict) -> str:
+        return '<Playlist name={0[name]!r} id={0[id]!r}>'.format(
+            playlist
+        )
+
+    def get_variant_str(self, variant: dict) -> str:
+        return ('<Variant name={0[name]!r} '
+                'channel={1[c]!r} '
+                'tag={1[v]!r}>'.format(
+                    variant,
+                    variant['variants'][0]
+                ))
+
+    def get_config_item_id(self, text: str) -> str:
+        if text is None:
+            return None
+        match = self.config_item_pattern.match(text)
+        if match is None:
+            return None
+        return match.group('id')
+
+    def get_localized_cosmetic(self, cosmetic: dict) -> dict:
+        cosmetic_id = cosmetic.get('id')
+        if not isinstance(cosmetic_id, str):
+            return cosmetic
+        name = None
+        display_value = None
+        for language in dict.fromkeys((self.config.get('lang') or 'en', 'en')):
+            path = f'{self.item_dir}/items_{language}'
+            if not self.isfile(path, force_file=True):
+                continue
+            try:
+                items = self.load_json(path, force_file=True).get('items', {})
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+            match = next(
+                (value for key, value in items.items()
+                 if key.casefold() == cosmetic_id.casefold()),
+                None
+            )
+            if not isinstance(match, dict):
+                continue
+            if not name:
+                name = match.get('name')
+            if not display_value:
+                display_value = (match.get('type') or {}).get('displayValue')
+            if name and display_value:
+                break
+        result = {**cosmetic}
+        if name:
+            result['name'] = name
+        if display_value:
+            result['type'] = {
+                **cosmetic.get('type', {}),
+                'displayValue': display_value
+            }
+        return result
+
+    def resolve_config_cosmetic(self, text: str, backend_type: str) -> str:
+        if not text:
+            return text
+        cosmetic_id = self.get_config_item_id(text)
+        if cosmetic_id is None:
+            cosmetic_id = text
+        cosmetic = self.searcher.get_item(cosmetic_id)
+        if cosmetic is None:
+            cosmetic = self.sub_items.get(cosmetic_id)
+        if cosmetic is not None and cosmetic.get('type', {}).get('backendValue') == backend_type:
+            return cosmetic.get('path') or cosmetic['id']
+        return cosmetic_id if self.get_config_item_id(text) is not None else text
+
+    def get_config_item_path(self, text: str) -> str:
+        if text is None:
+            return None
+        match = self.config_item_pattern.match(text)
+        if match is None:
+            return None
+        return match.group('path')
+
+    def get_config_playlist_id(self, text: str) -> str:
+        if text is None:
+            return None
+        match = self.config_playlist_pattern.match(text)
+        if match is None:
+            return None
+        return match.group('id')
+
+    def get_config_variant(self, text: str) -> dict:
+        if text is None:
+            return None
+        match = self.config_variant_pattern.match(text)
+        if match is None:
+            return None
+        return {
+            'name': match.group('name'),
+            'variants': [
+                {
+                    'c': match.group('channel'),
+                    'v': match.group('tag'),
+                    'dE': 0
+                }
+            ]
+        }
+
+    def port_file(self, filename: str, backup: Optional[bool] = True) -> None:
+        original = f'{filename}.json'
+        old = f'{filename}_old.json'
+
+        if not os.path.isfile(original) and os.path.isfile(old):
+            self.load_json(f'{filename}_old', force_file=True)
+            os.rename(old, original)
+
+        if self.mode != 'repl' or not os.path.isfile(original):
             return
-        owners = [(self.get_config_user_id(owner)
-                   or owner)
-                  for owner in self.config['fortnite']['owner']]
-        users = await self.fetch_multiple_users(owners)
-        for num, owner in enumerate(owners):
-            user = users.get(owner)
-            if user is None:
-                user = await self.fetch_user(owner, cache=True)
-            if user is None:
+
+        if self.isfile(filename):
+            return
+
+        data = self.load_json(filename, force_file=True)
+        self.save_json(filename, data)
+
+    def remove_unneeded_files(self) -> None:
+        pc_only = [
+            'INSTALL.bat',
+            'RUN.bat'
+        ]
+        repl_only = [
+            '.replit',
+            'pyproject.toml'
+        ]
+
+        if self.mode == 'pc':
+            for filename in repl_only:
+                if os.path.isfile(filename):
+                    os.remove(filename)
+            windows_only = [
+                'INSTALL.bat',
+                'RUN.bat'
+            ]
+            else_only = [
+                'INSTALL.sh',
+                'RUN.sh'
+            ]
+            if sys.platform == 'win32':
+                for filename in else_only:
+                    if os.path.isfile(filename):
+                        os.remove(filename)
+            else:
+                for filename in windows_only:
+                    if os.path.isfile(filename):
+                        os.remove(filename)
+        elif self.mode == 'repl':
+            for filename in pc_only:
+                if os.path.isfile(filename):
+                    os.remove(filename)
+
+    def setup(self) -> None:
+        self.remove_unneeded_files()
+        self.updater.ensure_default_json(self.dev)
+        files = [
+            ('config',),
+            ('commands',),
+            ('custom_commands',),
+            ('replies',),
+            ('cosmetic_presets',),
+            ('command_stats', False),
+            ('device_auths', False)
+        ]
+        for detail in files:
+            self.port_file(*detail)
+
+        self.config, self.error_config = self.load_config()
+        if self.config is None and self.error_config is None:
+            sys.exit(1)
+        if self.error_config:
+            self.send(
+                self.l(
+                    'error_keys',
+                    '\n'.join(self.error_config),
+                    default=(
+                        "以下のキーに問題がありました\n{0}\n"
+                        "There was an error on these keys\n{0}\n"
+                    )
+                ),
+                file=sys.stderr
+            )
+        self.webhook = WebhookClient(self, self, self.loop, self.http)
+        self.webhook.start()
+        if self.config['discord']['enabled']:
+
+            intents = discord.Intents.default()
+            intents.message_content = True
+
+            self.discord_client = DiscordClient(self, self.config, loop=self.loop, intents=intents)
+
+        if self.isfile(f"{self.lang_dir}/{self.config['lang']}", force_file=True):
+            self.localize = self.load_localize(self.config['lang'])
+        else:
+            self.localize = self.load_localize('en')
+
+        self.commands, self.error_commands = self.load_commands()
+        if self.commands is None and self.error_commands is None:
+            sys.exit(1)
+        if self.error_commands:
+            self.send(
+                self.l(
+                    'error_keys',
+                    '\n'.join(self.error_commands),
+                    default=(
+                        "以下のキーに問題がありました\n{0}\n"
+                        "There was an error on keys\n{0}\n"
+                    )
+                ),
+                file=sys.stderr
+            )
+
+        self.custom_commands, self.error_custom_commands = self.load_custom_commands()
+        if self.custom_commands is None and self.error_custom_commands is None:
+            sys.exit(1)
+        if self.error_custom_commands:
+            self.send(
+                self.l(
+                    'error_keys',
+                    '\n'.join(self.error_custom_commands),
+                    default=(
+                        "以下のキーに問題がありました\n{0}\n"
+                        "There was an error on keys\n{0}\n"
+                    )
+                ),
+                file=sys.stderr
+            )
+
+        self.replies, self.error_replies = self.load_replies()
+        if self.replies is None and self.error_replies is None:
+            sys.exit(1)
+        if self.error_replies:
+            self.send(
+                self.l(
+                    'error_keys',
+                    '\n'.join(self.error_replies),
+                    default=(
+                        "以下のキーに問題がありました\n{0}\n"
+                        "There was an error on keys\n{0}\n"
+                    )
+                ),
+                file=sys.stderr
+            )
+
+        ids = [f'{prefix}_'.lower() for prefix in self.BACKEND_TO_ID_CONVERTER.values()]
+        self.whitelist_commands = []
+        for identifier in self.commands['whitelist_commands']:
+            identifier = identifier.lower()
+            command = self.all_commands.get(identifier)
+            if command is None and identifier not in [*ids, 'playlist_', 'item_search']:
                 self.send(
                     self.l(
-                        'owner_not_found',
-                        owner
-                    ),
-                    add_p=self.time
+                        'command_not_found',
+                        self.l('whitelist_command'),
+                        identifier
+                    )
                 )
             else:
-                self._owner[user.id] = user
+                self.whitelist_commands.append(identifier)
+
+        self.user_commands = []
+        for identifier in self.commands['user_commands']:
+            identifier = identifier.lower()
+            command = self.all_commands.get(identifier)
+            if command is None and identifier not in [*ids, 'playlist_', 'item_search']:
                 self.send(
                     self.l(
-                        'owner_log',
-                        self.name(user)
+                        'command_not_found',
+                        self.l('user_command'),
+                        identifier
+                    )
+                )
+            else:
+                self.user_commands.append(identifier)
+
+        if not self.is_error():
+            self.send(
+                self.l(
+                    'load_success',
+                    default=(
+                        "正常に読み込みが完了しました\n"
+                        "Loading successfully finished\n"
+                    )
+                ),
+                color=green
+            )
+        elif self.config['web']['enabled']:
+            self.send(
+                self.l(
+                    'load_failed_web',
+                    default=(
+                        "正常に読み込みが完了しませんでした。ファイルを直接修正するか、Webから修正してください\n"
+                        "Loading didn't finish successfully. Please fix files directly or fix from web\n"
+                    )
+                ),
+                file=sys.stderr
+            )
+        else:
+            self.send(
+                self.l(
+                    'load_failed',
+                    default=(
+                        "正常に読み込みが完了しませんでした。ファイルを修正してください\n"
+                        "Loading didn't finish successfully. Please fix files\n"
+                    )
+                ),
+                file=sys.stderr
+            )
+            sys.exit(1)
+
+        try:
+            self.cosmetic_presets = self.get_cosmetic_presets()
+        except (json.decoder.JSONDecodeError, UnicodeDecodeError) as e:
+            self.debug_print_exception(e)
+            if self.isfile('cosmetic_presets_old'):
+                self.remove('cosmetic_presets_old')
+            self.rename('cosmetic_presets', 'cosmetic_presets_old')
+            try:
+                self.remove('cosmetic_presets')
+            except Exception as e:
+                self.debug_print_exception(e)
+            self.cosmetic_presets = {}
+
+        try:
+            self.command_stats = self.get_command_stats()
+        except (json.decoder.JSONDecodeError, UnicodeDecodeError) as e:
+            self.debug_print_exception(e)
+            if self.isfile('command_stats_old'):
+                self.remove('command_stats_old')
+            self.rename('command_stats', 'command_stats_old')
+            try:
+                self.remove('command_stats')
+            except Exception as e:
+                self.debug_print_exception(e)
+            self.command_stats = {}
+
+
+    async def aexec(self, body: str, variables: dict) -> Tuple[Any, str, str]:
+        body = self.cleanup_code(body)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+
+        exc = f"async def __exc__():\n{textwrap.indent(body,'  ')}"
+        exec(exc, variables)
+
+        func = variables['__exc__']
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            return await func(), stdout.getvalue(), stderr.getvalue()
+
+
+    def format_item(self, data: dict, mode: str) -> dict:
+        if mode == 'Fortnite-API':
+            backend_type = data['type']['backendValue']
+            path = data.get('path')
+            if path:
+                asset_path = f"{backend_type}ItemDefinition'{path.replace('FortniteGame/Content', '/Game')}.{path.split('/')[-1]}'"
+            else:
+                asset_path = MyClientPartyMember.get_asset_path(backend_type, data['id'])
+            return {
+                'id': data['id'],
+                'path': asset_path,
+                'name': data['name'],
+                'url': (data.get('images') or {}).get('icon'),
+                'type': data['type'],
+                'set': (data.get('set') or {}).get('value'),
+                'variants': self.convert_variant(data.get('variants'))
+            }
+        elif mode == 'FortniteApi.io':
+            return {
+                'id': data['id'],
+                'path': MyClientPartyMember.get_asset_path(self.convert_to_backend_type(data['type']), data['id']),
+                'name': data['name'],
+                'url': data['images']['icon'],
+                'type': {
+                    'value': data['type'],
+                    'displayValue': (
+                        self.l(data['type']).get_text()
+                    ),
+                    'backendValue': self.convert_to_backend_type(data['type'])
+                },
+                'set': data['set'] if data['set'] else None,
+                'variants': None
+            }
+
+    def format_items(self, data: list, mode: str) -> list:
+        types = [
+            'AthenaCharacter',
+            'AthenaBackpack',
+            'AthenaPet',
+            'AthenaPetCarrier',
+            'AthenaPickaxe',
+            'AthenaDance',
+            'AthenaEmoji',
+            'AthenaToy'
+        ]
+        return [
+            self.format_item(item, mode)
+            for item in sorted(data, key=lambda x: x['id'])
+            if (item.get('type') or {}).get('backendValue') in types
+        ]
+
+    async def get_item_data(self, lang: str) -> list:
+        if self.config['api'] == 'Fortnite-API':
+            return self.format_items((await self.http.get(
+                'https://fortnite-api.com/v2/cosmetics/br',
+                params={'language': lang}
+            ))['data'], self.config['api'])
+        elif self.config['api'] == 'FortniteApi.io':
+            items = (await self.http.get(
+                'https://fortniteapi.io/v1/items/list',
+                params={'lang': lang},
+                headers={'Authorization': self.config['api_key']}
+            ))['items']
+            return self.format_items(
+                sum(
+                    [v for k, v in items.items() if k not in [
+                        'bannertoken',
+                        'bundle',
+                        'cosmeticvariant'
+                    ]],
+                    []
+                ),
+                self.config['api']
+            )
+
+    async def store_item_data(self, lang: str) -> None:
+        if self.isfile(f'{self.item_dir}/items_{lang}', force_file=True):
+            items = await self.aload_json(f'{self.item_dir}/items_{lang}', force_file=True)
+            items['items'] = CaseInsensitiveDict(items['items'])
+        else:
+            items = {'api': None, 'items': CaseInsensitiveDict()}
+        data = await self.get_item_data(lang)
+        if self.config['api'] == 'FortniteApi.io':
+            for item in data:
+                i = items['items'].get(item['id'])
+                if i is None:
+                    items['items'][item['id']] = item
+                elif i['variants'] is not None:
+                    item['variants'] = i['variants']
+                    items['items'][item['id']] = item
+        else:
+            for item in data:
+                items['items'][item['id']] = item
+        items['api'] = self.config['api']
+        self.save_json(
+            f'{self.item_dir}/items_{lang}',
+            items,
+            force_file=True,
+            compact=False
+        )
+
+    async def store_new_item_data(self, lang: str) -> None:
+            if self.isfile(f'{self.item_dir}/new_items_{lang}', force_file=True):
+                items = await self.aload_json(f'{self.item_dir}/new_items_{lang}', force_file=True)
+                items['items'] = CaseInsensitiveDict(items['items'])
+            else:
+                items = {'api': None, 'items': CaseInsensitiveDict()}
+            data = {i['id']: i for i in items['items'].values()}
+            if self.config['api'] == 'FortniteApi.io':
+                for item in items['items'].values():
+                    i = data.get(item['id'])
+                    if i is None:
+                        continue
+                    if item['variants'] is not None:
+                        data[item['id']]['variants'] = item['variants']
+        
+            items['api'] = self.config['api']
+            self.save_json(
+                f'{self.item_dir}/new_items_{lang}',
+                {'api': self.config['api'], 'items': data},
+                force_file=True,
+                compact=False
+            )
+
+    def format_playlist(self, data: dict, mode: str) -> dict:
+        if mode == 'Fortnite-API':
+            return {
+                'id': data['id'],
+                'name': data['name']
+            }
+        elif mode == 'FortniteApi.io':
+            return {
+                'id': f'Playlist_{data["id"]}',
+                'name': data['name']
+            }
+
+    def format_playlists(self, data: list, mode: str) -> list:
+        return [
+            self.format_playlist(playlist, mode)
+            for playlist in sorted(data, key=lambda x: x['id'])
+        ]
+
+    async def get_playlists_data(self, lang: str) -> list:
+        if self.config['api'] == 'Fortnite-API':
+            return self.format_playlists(
+                (await self.http.get(
+                    'https://fortnite-api.com/v1/playlists',
+                    params={'language': lang}
+                ))['data'], self.config['api']
+            )
+        elif self.config['api'] == 'FortniteApi.io':
+            return self.format_playlists(
+                (await self.http.get(
+                    'https://fortniteapi.io/v1/game/modes',
+                    params={'lang': lang},
+                    headers={'Authorization': self.config['api_key']}
+                ))['modes'], self.config['api']
+            )
+
+    async def store_playlists_data(self, lang: str) -> None:
+        if self.isfile(f'{self.item_dir}/playlists_{lang}', force_file=True):
+            playlists = await self.aload_json(f'{self.item_dir}/playlists_{lang}', force_file=True)
+            playlists['playlists'] = CaseInsensitiveDict(playlists['playlists'])
+        else:
+            playlists = {'api': None, 'playlists': CaseInsensitiveDict()}
+        data = await self.get_playlists_data(lang)
+        for playlist in data:
+            playlists['playlists'][playlist['id']] = playlist
+        playlists['api'] = self.config['api']
+        self.save_json(
+            f'{self.item_dir}/playlists_{lang}',
+            playlists,
+            force_file=True,
+            compact=False
+        )
+
+
+    async def get_banner_data(self) -> dict:
+        if self.config['api'] == 'Fortnite-API':
+            data = (await self.http.get(
+                'https://fortnite-api.com/v1/banners'
+            ))['data']
+            return {
+                banner['id']: banner['images']['icon'] for banner in data
+            }
+        elif self.config['api'] == 'FortniteApi.io':
+            return {}
+
+    async def store_banner_data(self) -> None:
+        if self.isfile(f'{self.item_dir}/banners', force_file=True):
+            banners = await self.aload_json(f'{self.item_dir}/banners', force_file=True)
+            banners['banners'] = CaseInsensitiveDict(banners['banners'])
+        else:
+            banners = {'api': None, 'banners': CaseInsensitiveDict()}
+        data = await self.get_banner_data()
+        for id, image in data.items():
+            banners['banners'][id] = image
+        banners['api'] = self.config['api']
+        self.save_json(
+            f'{self.item_dir}/banners',
+            banners,
+            force_file=True,
+            compact=False
+        )
+
+    def get_banner_url(self, banner_id: str) -> Optional[str]:
+        return self.banners.get(banner_id, self.web.url_for('static', filename='images/banner.jpg'))
+
+
+
+    def error_callback(self, client: Client, e: Exception):
+        if client.discord_client is not None and client.discord_client.is_error:
+            self.print_exception(e)
+            self.send(
+                self.l('discord_login_failed', self.config['discord']['token']),
+                add_p=self.time,
+                file=sys.stderr
+            )
+            return
+
+        self.print_exception(e)
+        self.send(
+            self.l('login_failed', client.config.get('id', str(client.num))),
+            add_p=self.time,
+            file=sys.stderr
+        )
+
+    async def all_ready_callback(self):
+        if len(self.clients) > 1:
+            await asyncio.gather(*[client.wait_until_ready() for client in self.clients])
+            self.send(
+                self.l(
+                    'all_login'
+                ),
+                color=green,
+                add_p=self.time
+            )
+
+    async def update_data(self) -> None:
+        # Cosmetics
+        tasks = []
+        if self.isfile(f"{self.item_dir}/items_{self.config['search_lang']}", force_file=True):
+            try:
+                items = await self.aload_json(f"{self.item_dir}/items_{self.config['search_lang']}", force_file=True)
+            except json.decoder.JSONDecodeError as e:
+                self.debug_print_exception(e)
+                await self.aremove(f"{self.item_dir}/items_{self.config['search_lang']}", force_file=True)
+                flag = True
+            else:
+                if items['api'] != self.config['api']:
+                    flag = True
+                else:
+                    flag = self.is_not_edited_for(
+                        f"{self.item_dir}/items_{self.config['search_lang']}",
+                        datetime.timedelta(hours=2),
+                        force_file=True
+                    )
+        else:
+            flag = True
+        if flag:
+            tasks.append(self.loop.create_task(self.store_item_data(self.config['search_lang'])))
+
+        if self.config['sub_search_lang'] != self.config['search_lang'] and self.isfile(f"{self.item_dir}/items_{self.config['sub_search_lang']}", force_file=True):
+            try:
+                items = await self.aload_json(f"{self.item_dir}/items_{self.config['sub_search_lang']}", force_file=True)
+            except json.decoder.JSONDecodeError as e:
+                self.debug_print_exception(e)
+                await self.aremove(f"{self.item_dir}/items_{self.config['sub_search_lang']}", force_file=True)
+                flag = True
+            else:
+                if items['api'] != self.config['api']:
+                    flag = True
+                else:
+                    flag = self.is_not_edited_for(
+                        f"{self.item_dir}/items_{self.config['sub_search_lang']}",
+                        datetime.timedelta(hours=2),
+                        force_file=True
+                    )
+        else:
+            flag = True
+        if flag and self.config['sub_search_lang'] != self.config['search_lang']:
+            tasks.append(self.loop.create_task(self.store_item_data(self.config['sub_search_lang'])))
+
+        exception = False
+        if tasks:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+            for p in pending:
+                if not p.done():
+                    p.cancel()
+            for d in done:
+                if d.exception() is not None:
+                    exception = True
+                    self.print_exception(d.exception())
+            if exception:
+                self.send(
+                    self.l(
+                        'get_item_failed'
+                    ),
+                    file=sys.stderr
+                )
+                for lang in (self.config['search_lang'], self.config['sub_search_lang']):
+                    if not self.isfile(f'{self.item_dir}/items_{lang}', force_file=True):
+                        sys.exit(1)
+
+        for lang in dict.fromkeys((self.config['lang'], 'en')):
+            path = f'{self.item_dir}/items_{lang}'
+            if not self.isfile(path, force_file=True):
+                try:
+                    await self.store_item_data(lang)
+                except Exception as exc:
+                    self.debug_print_exception(exc)
+
+        for lang in dict.fromkeys((self.config['search_lang'], self.config['sub_search_lang'])):
+            path = f'{self.item_dir}/new_items_{lang}'
+            if self.isfile(path, force_file=True):
+                try:
+                    items = await self.aload_json(path, force_file=True)
+                except (json.decoder.JSONDecodeError, KeyError) as e:
+                    self.debug_print_exception(e)
+                    await self.aremove(path, force_file=True)
+                    flag = True
+                else:
+                    flag = items.get('api') != self.config['api'] or self.is_not_edited_for(
+                        path,
+                        datetime.timedelta(hours=2),
+                        force_file=True
+                    )
+            else:
+                flag = True
+            if flag:
+                try:
+                    await self.store_new_item_data(lang)
+                except Exception as e:
+                    self.print_exception(e)
+                    self.send(self.l('get_item_failed'), file=sys.stderr)
+                    if not self.isfile(path, force_file=True):
+                        self.save_json(
+                            path,
+                            {'api': self.config['api'], 'items': {}},
+                            force_file=True,
+                            compact=False
+                        )
+
+        # Playlists
+        tasks = []
+        if self.isfile(f"{self.item_dir}/playlists_{self.config['search_lang']}", force_file=True):
+            try:
+                playlists = await self.aload_json(f"{self.item_dir}/playlists_{self.config['search_lang']}", force_file=True)
+            except json.decoder.JSONDecodeError as e:
+                self.debug_print_exception(e)
+                await self.aremove(f"{self.item_dir}/playlists_{self.config['search_lang']}", force_file=True)
+                flag = True
+            else:
+                if playlists['api'] != self.config['api']:
+                    flag = True
+                else:
+                    flag = self.is_not_edited_for(
+                        f"{self.item_dir}/playlists_{self.config['search_lang']}",
+                        datetime.timedelta(hours=2),
+                        force_file=True
+                    )
+        else:
+            flag = True
+        if flag:
+            tasks.append(self.loop.create_task(self.store_playlists_data(self.config['search_lang'])))
+
+        if self.config['sub_search_lang'] != self.config['search_lang'] and self.isfile(f"{self.item_dir}/playlists_{self.config['sub_search_lang']}", force_file=True):
+            try:
+                playlists = await self.aload_json(f"{self.item_dir}/playlists_{self.config['sub_search_lang']}", force_file=True)
+            except json.decoder.JSONDecodeError as e:
+                self.debug_print_exception(e)
+                await self.aremove(f"{self.item_dir}/playlists_{self.config['sub_search_lang']}", force_file=True)
+                flag = True
+            else:
+                if playlists['api'] != self.config['api']:
+                    flag = True
+                else:
+                    flag = self.is_not_edited_for(
+                        f"{self.item_dir}/playlists_{self.config['sub_search_lang']}",
+                        datetime.timedelta(hours=2),
+                        force_file=True
+                    )
+        else:
+            flag = True
+        if flag and self.config['sub_search_lang'] != self.config['search_lang']:
+            tasks.append(self.loop.create_task(self.store_playlists_data(self.config['sub_search_lang'])))
+
+        exception = False
+        if tasks:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+            for p in pending:
+                if not p.done():
+                    p.cancel()
+            for d in done:
+                if d.exception() is not None:
+                    exception = True
+                    self.print_exception(d.exception())
+            if exception:
+                self.send(
+                    self.l(
+                        'get_playlist_failed'
+                    ),
+                    file=sys.stderr
+                )
+                for lang in (self.config['search_lang'], self.config['sub_search_lang']):
+                    if not self.isfile(f'{self.item_dir}/playlists_{lang}', force_file=True):
+                        sys.exit(1)
+
+        # Banner
+        if not exception:
+            if self.isfile(f'{self.item_dir}/banners', force_file=True):
+                try:
+                    banners = await self.aload_json(f"{self.item_dir}/banners", force_file=True)
+                except json.decoder.JSONDecodeError as e:
+                    self.debug_print_exception(e)
+                    await self.aremove(f"{self.item_dir}/banners", force_file=True)
+                    flag = True
+                else:
+                    if banners['api'] != self.config['api']:
+                        flag = True
+                    else:
+                        flag = self.is_not_edited_for(
+                            f'{self.item_dir}/banners',
+                            datetime.timedelta(hours=2),
+                            force_file=True
+                        )
+            else:
+                flag = True
+            if flag:
+                await self.store_banner_data()
+
+        required_files = [
+            f'{self.item_dir}/items_{lang}'
+            for lang in (self.config['search_lang'], self.config['sub_search_lang'])
+        ] + [
+            f'{self.item_dir}/playlists_{lang}'
+            for lang in (self.config['search_lang'], self.config['sub_search_lang'])
+        ] + [
+            f'{self.item_dir}/new_items_{lang}'
+            for lang in (self.config['search_lang'], self.config['sub_search_lang'])
+        ]
+        if all(self.isfile(path, force_file=True) for path in required_files):
+            self.cleanup_item_languages()
+
+    def cleanup_item_languages(self) -> None:
+        active_languages = {
+            str(self.config[key]).lower()
+            for key in ('search_lang', 'sub_search_lang')
+            if self.config.get(key)
+        }
+        item_directory = os.path.join(self.item_dir)
+        for filename in os.listdir(item_directory):
+            for prefix in ('items_', 'new_items_', 'playlists_'):
+                if not filename.startswith(prefix) or not filename.endswith('.json'):
+                    continue
+                language = filename[len(prefix):-5].lower()
+                if language in active_languages:
+                    break
+                path = os.path.join(item_directory, filename)
+                if os.path.isfile(path):
+                    os.remove(path)
+                break
+
+    def load_data(self) -> None:
+        self.main_items = CaseInsensitiveDict(self.load_json(
+            f'{self.item_dir}/items_{self.config["search_lang"]}',
+            force_file=True
+        )['items'])
+        self.sub_items = CaseInsensitiveDict(self.load_json(
+            f'{self.item_dir}/items_{self.config["sub_search_lang"]}',
+            force_file=True
+        )['items'])
+        self.new_items = CaseInsensitiveDict(self.load_json(
+            f'{self.item_dir}/new_items_{self.config["search_lang"]}',
+            force_file=True
+        )['items'])
+        self.main_playlists = CaseInsensitiveDict(self.load_json(
+            f'{self.item_dir}/playlists_{self.config["search_lang"]}',
+            force_file=True
+        )['playlists'])
+        self.sub_playlists = CaseInsensitiveDict(self.load_json(
+            f'{self.item_dir}/playlists_{self.config["sub_search_lang"]}',
+            force_file=True
+        )['playlists'])
+        self.banners = CaseInsensitiveDict(self.load_json(
+            f'{self.item_dir}/banners',
+            force_file=True
+        )['banners'])
+
+    def fix_config(self, config: dict) -> None:
+        if isinstance(config['fortnite']['party']['privacy'], str):
+            config['fortnite']['party']['privacy'] = getattr(
+                PartyPrivacy,
+                config['fortnite']['party']['privacy'].upper()
+            )
+        if isinstance(config['fortnite']['platform'], str):
+            config['fortnite']['platform'] = rebootpy.Platform(
+                config['fortnite']['platform'].upper()
+            )
+        for num, channel in enumerate(config['discord']['channels']):
+            config['discord']['channels'][num] = self.cleanup_channel_name(channel)
+        if isinstance(config['discord']['status_type'], str):
+            config['discord']['status_type'] = getattr(
+                discord.ActivityType,
+                config['discord']['status_type'].lower()
+            )
+        if config['fortnite']['ng_platforms'] is not None:
+            for num, ng_platform in enumerate(config['fortnite']['ng_platforms']):
+                config['fortnite']['ng_platforms'][num] = rebootpy.Platform(
+                    ng_platform.upper()
+                )
+        self.fix_cosmetic_config(config)
+
+    def fix_config_all(self) -> None:
+        if isinstance(self.config['discord']['status_type'], str):
+            self.config['discord']['status_type'] = getattr(
+                discord.ActivityType,
+                self.config['discord']['status_type'].lower()
+            )
+        for num, channel in enumerate(self.config['discord']['channels']):
+            self.config['discord']['channels'][num] = self.cleanup_channel_name(channel)
+        for config in self.config['clients']:
+            self.fix_config(config)
+
+    def fix_cosmetic_config(self, config: dict) -> None:
+        if config['fortnite']['party']['playlist']:
+            if self.get_config_playlist_id(config['fortnite']['party']['playlist']) is None:
+                playlist = self.searcher.get_playlist(
+                    config['fortnite']['party']['playlist']
+                )
+                if playlist is None:
+                    playlists = self.searcher.search_playlist_name_id(
+                        config['fortnite']['party']['playlist']
+                    )
+                    if len(playlists) != 0:
+                        playlist = playlists[0]
+                if playlist is not None:
+                    config['fortnite']['party']['playlist'] = (
+                        self.get_playlist_str(playlist)
+                    )
+                else:
+                    self.send(
+                        self.l(
+                            'not_found',
+                            self.l('playlist'),
+                            config['fortnite']['party']['playlist']
+                        ),
+                        add_p=self.time,
+                        file=sys.stderr
+                    )
+
+        for item in ['AthenaCharacter',
+                     'AthenaBackpack,AthenaPet,AthenaPetCarrier',
+                     'AthenaPickaxe',
+                     'AthenaDance,AthenaEmoji,AthenaToy']:
+            lang_key = self.convert_backend_type(item.split(",")[0])
+            for prefix in ['', 'join_', 'leave_']:
+                key = f'{prefix}{lang_key}'
+                style_key = f'{key}_style'
+                if not config['fortnite'][key]:
+                    continue
+
+                def fix_cosmetic_style_config():
+                    if 'AthenaDance' in item or not config['fortnite'][style_key]:
+                        return
+                    for num, style_info in enumerate(config['fortnite'][style_key]):
+                        if self.get_config_variant(style_info) is not None:
+                            continue
+                        styles = self.searcher.search_style(
+                            self.get_config_item_id(config['fortnite'][key]),
+                            style_info
+                        )
+                        if len(styles) != 0:
+                            style = styles[0]
+                            config['fortnite'][style_key][num] = (
+                                self.get_variant_str(style)
+                            )
+                        else:
+                            self.send(
+                                self.l(
+                                    'not_found',
+                                    self.l('style'),
+                                    config['fortnite'][key]
+                                ),
+                                add_p=self.time,
+                                file=sys.stderr
+                            )
+
+                if self.get_config_item_id(config['fortnite'][key]) is not None:
+                    fix_cosmetic_style_config()
+                    continue
+                if config['fortnite'][key]:
+                    old = re.compile(
+                        r"<Item name='(?P<name>.+)' "
+                        r"id='(?P<id>.+)'>"
+                    )
+                    match = old.match(config['fortnite'][key])
+                    cosmetic = self.searcher.get_item(
+                        match.group('id') if match is not None else config['fortnite'][key]
+                    )
+                    if cosmetic is None:
+                        cosmetics = self.searcher.search_item_name_id(
+                            config['fortnite'][key],
+                            item
+                        )
+                        if len(cosmetics) != 0:
+                            cosmetic = cosmetics[0]
+                    if cosmetic is not None:
+                        config['fortnite'][key] = (
+                            self.get_item_str(cosmetic)
+                        )
+                        fix_cosmetic_style_config()
+                    else:
+                        self.send(
+                            self.l(
+                                'not_found',
+                                self.l(lang_key),
+                                config['fortnite'][key]
+                            ),
+                            add_p=self.time,
+                            file=sys.stderr
+                        )
+
+            key = f'ng_{lang_key}s'
+            if not config['fortnite'][key]:
+                continue
+            for num, value in enumerate(config['fortnite'][key]):
+                if self.get_config_item_id(value) is not None:
+                    continue
+                if value:
+                    cosmetic = self.searcher.get_item(
+                        value
+                    )
+                    if cosmetic is None:
+                        cosmetics = self.searcher.search_item_name_id(
+                            value,
+                            item
+                        )
+                        if len(cosmetics) != 0:
+                            cosmetic = cosmetics[0]
+                    if cosmetic is not None:
+                        config['fortnite'][key][num] = (
+                            self.get_item_str(cosmetic)
+                        )
+                    else:
+                        self.send(
+                            self.l(
+                                'not_found',
+                                self.l(lang_key),
+                                value
+                            ),
+                            add_p=self.time,
+                            file=sys.stderr
+                        )
+
+    def fix_cosmetic_config_all(self) -> None:
+        for config in self.config['clients']:
+            self.fix_cosmetic_config(config)
+
+    async def reboot(self) -> None:
+        await self.close()
+        os.execv(sys.executable, [sys.executable, sys.argv[0], *sys.argv[1:]])
+
+    async def close(self) -> None:
+        if self.server is not None:
+            await self.server.close()
+
+        clients = [
+            client for client in self.clients
+            if client.is_ready() or client.is_booting()
+        ]
+
+        if clients:
+            try:
+                await asyncio.wait_for(
+                    rebootpy.close_multiple(clients),
+                    timeout=15
+                )
+            except asyncio.TimeoutError:
+                pass
+
+        await self.http.close()
+
+    async def rebooter(self) -> None:
+        await asyncio.sleep(self.config['restart_in'])
+        await self.reboot()
+
+    async def save_command_stats(self) -> None:
+        while True:
+            await asyncio.sleep(60)
+            self.store_command_stats()
+
+    async def start(self) -> None:
+        self.send(
+            self.l('credit'),
+            color=cyan
+        )
+        self.send(
+             f'{self.l("loglevel", self.l("loglevel_" + self.config["loglevel"]))}\n',
+            color=green
+        )
+
+        if self.config['debug']:
+            logger = logging.getLogger('rebootpy.auth')
+            logger.setLevel(level=logging.DEBUG)
+            handler = logging.StreamHandler(sys.stdout)
+            handler.setFormatter(logging.Formatter('\u001b[35m %(asctime)s:%(levelname)s:%(name)s: %(message)s \u001b[0m'))
+            logger.addHandler(handler)
+
+            logger = logging.getLogger('rebootpy.http')
+            logger.setLevel(level=logging.DEBUG)
+            handler = logging.StreamHandler(sys.stdout)
+            handler.setFormatter(logging.Formatter('\u001b[35m %(asctime)s:%(levelname)s:%(name)s: %(message)s \u001b[0m'))
+            logger.addHandler(handler)
+
+
+        version = sys.version_info
+        if (version.major, version.minor) < (3, 14) and self.mode != 'repl':
+            self.send(
+                self.l(
+                    'not_recommended_version',
+                    platform.python_version()
+                ),
+                color=yellow
+            )
+        python_64bit = sys.maxsize > 2 ** 32
+        if sys.platform == 'win32':
+            os_64bit = os.getenv('PROCESSOR_ARCHITECTURE') != 'x86'
+        elif sys.platform == 'linux':
+            output = subprocess.check_output(['uname', '-a']).decode()
+            os_64bit = 'x86_64' in output or 'amd64' in output
+        elif sys.platform == 'darwin':
+            os_64bit = (
+                subprocess.check_output(['uname', '-a']).decode()
+            ).endswith('x86_64')
+        else:
+            os_64bit = python_64bit
+        if os_64bit and not python_64bit:
+            self.send(
+                self.l(
+                    'bit_mismatch',
+                    '64' if python_64bit else '32',
+                    '64' if os_64bit else '32'
+                ),
+                color=yellow
+            )
+
+        if self.config['check_update_on_startup']:
+            if await self.updater.check_updates(self.dev):
+                await self.reboot()
+                sys.exit(0)
+
+        if not self.is_error() and self.config['status'] == 1:
+            self.send(
+                self.l(
+                    'updating',
+                ),
+                add_p=self.time
+            )
+            await self.update_data()
+            self.load_data()
+            self.searcher = Searcher(
+                self,
+                self.main_items,
+                self.sub_items,
+                self.main_playlists,
+                self.sub_playlists,
+                True,
+                False
+            )
+            self.send(
+                self.l(
+                    'booting',
+                ),
+                add_p=self.time
+            )
+            if self.config['restart_in']:
+                self.loop.create_task(self.rebooter())
+            self.loop.create_task(self.save_command_stats())
+        if self.config['web']['enabled'] or self.config['status'] == 0:
+            if not self.config['web']['access_log']:
+                logger = getLogger('sanic.root')
+                logger.setLevel(WARNING)
+            try:
+                await self.web._startup()
+                self.server = await self.web.create_server(
+                    host=self.config['web']['ip'],
+                    port=self.config['web']['port'],
+                    access_log=self.config['web']['access_log'],
+                    return_asyncio_server=True
+                )
+            except OSError as e:
+                self.debug_print_exception(e)
+                self.send(
+                    self.l(
+                        'web_already_running'
+                    ),
+                    add_p=self.time,
+                    file=sys.stderr
+                )
+            else:
+                if self.mode == 'glitch':
+                    url = f'https://{os.getenv("PROJECT_DOMAIN")}.glitch.me'
+                elif self.mode == 'repl':
+                    domain = os.getenv('REPLIT_DEV_DOMAIN') or (os.getenv('REPLIT_DOMAINS') or '').split(',')[0].strip()
+                    url = f'https://{domain}' if domain else f"http://{self.config['web']['ip']}:{self.config['web']['port']}"
+                else:
+                    url = f"http://{self.config['web']['ip']}:{self.config['web']['port']}"
+                self.send(
+                    self.l(
+                        'web_running',
+                        url
                     ),
                     color=green,
                     add_p=self.time
                 )
-                self.config['fortnite']['owner'][num] = self.get_user_str(user)
-                if not self.has_friend(user.id) and self.is_accept_friend_for(user.id):
-                    pending = self.get_incoming_pending_friend(user.id)
-                    if pending is not None:
-                        await self.accept_request(pending)
-                    elif not self.is_outgoing_pending(user.id):
-                        await self.send_friend_request(user)
-
-    async def _update_user_list(self, lists: list, data_list: list) -> None:
-        users = await self.fetch_multiple_users(sum(lists, []))
-        for (keys, add_friend), list_users in zip(data_list, lists):
-            attr = keys[-1]
-            setattr(self, f'_{attr}', {})
-            for num, list_user in enumerate(list_users):
-                user = users.get(list_user)
-                if user is None:
-                    user = await self.fetch_user(list_user, cache=True)
-                if user is None:
+                if (self.mode == 'repl' and (not self.config['web']['login_required']
+                        or (self.config['web']['login_required'] and not self.config['web']['password']))):
                     self.send(
-                        self.l(
-                            'list_user_not_found',
-                            self.l(attr),
-                            list_user
-                        ),
-                        add_p=self.time,
-                        file=sys.stderr
-                    )
-                else:
-                    text = self.bot.eval_dict(self.config, keys)
-                    exec(f'self.config{text}[{num}] = self.get_user_str(user)')
-
-                    getattr(self, f'_{attr}')[user.id] = user
-                    self.send(
-                        self.l(
-                            'list_user_log',
-                            self.l(attr),
-                            self.name(user)
-                        ),
-                        color=green,
-                        add_p=self.time
-                    )
-                    if add_friend:
-                        if not self.has_friend(user.id) and self.is_accept_friend_for(user.id):
-                            pending = self.get_incoming_pending_friend(user.id)
-                            if pending is not None:
-                                await self.accept_request(pending)
-                            elif not self.is_outgoing_pending(user.id):
-                                await self.send_friend_request(user)
-                        friend = self.get_friend(user.id)
-                        if friend is not None:
-                            getattr(self, f'_{attr}')[user.id] = friend
-
-    async def update_user_lists(self) -> None:
-        data_list = [
-            (['fortnite', 'whitelist'], False),
-            (['fortnite', 'blacklist'], False),
-            (['fortnite', 'invitelist'], True),
-            (['fortnite', 'botlist'], False)
-        ]
-        lists = [self.bot.get_dict_key(self.config, keys)
-                 for keys, _ in data_list
-                 if self.bot.get_dict_key(self.config, keys) is not None]
-        lists = [[(self.get_config_user_id(user)
-                   or user)
-                  for user in list_users]
-                 for list_users in lists]
-        await self._update_user_list(
-            lists,
-            data_list
-        )
-
-    async def _update_multiple_select_list(self, lists: list, keys_list: list) -> None:
-        users = await self.fetch_multiple_users(sum(lists, []))
-        for keys, list_users in zip(keys_list, lists):
-            attr = keys[-1]
-            setattr(self, f'_{attr}', {})
-            for num, list_user in enumerate(list_users):
-                if list_user in ['user', 'whitelist',
-                                 'blacklist', 'owner', 'bot']:
-                    getattr(self, f'_{attr}')[list_user] = list_user
-                    continue
-                user = users.get(list_user)
-                if user is None:
-                    user = await self.fetch_user(list_user, cache=True)
-                if user is not None:
-                    text = self.bot.eval_dict(self.config, keys)
-                    exec(f'self.config{text}[{num}] = self.get_user_str(user)')
-                    getattr(self, f'_{attr}')[user.id] = user
-                    self.send(
-                        self.l(
-                            'multiple_select_user_log',
-                            attr,
-                            self.name(user)
-                        ),
-                        color=green,
-                        add_p=self.time
-                    )
-                else:
-                    self.send(
-                        self.l(
-                            'multiple_select_user_not_found',
-                            attr,
-                            list_user
-                        ),
-                        add_p=self.time,
-                        file=sys.stderr
+                        self.l('password_not_set'),
+                        color=yellow
                     )
 
-    async def update_multiple_select_lists(self) -> None:
-        keys_list = [
-            ['fortnite', 'outfit_mimic_for'],
-            ['fortnite', 'outfit_lock_for'],
-            ['fortnite', 'backpack_mimic_for'],
-            ['fortnite', 'backpack_lock_for'],
-            ['fortnite', 'pickaxe_mimic_for'],
-            ['fortnite', 'pickaxe_lock_for'],
-            ['fortnite', 'emote_mimic_for'],
-            ['fortnite', 'emote_lock_for'],
-            ['fortnite', 'accept_invite_for'],
-            ['fortnite', 'decline_invite_when'],
-            ['fortnite', 'whisper_enable_for'],
-            ['fortnite', 'party_chat_enable_for'],
-            ['fortnite', 'hide_for'],
-            ['ng_word_for']
-        ]
-        lists = [self.bot.get_dict_key(self.config, keys)
-                 for keys in keys_list
-                 if self.bot.get_dict_key(self.config, keys) is not None]
-        lists = [[(self.get_config_user_id(user)
-                   or user)
-                  for user in list_users]
-                 for list_users in lists]
-        await self._update_multiple_select_list(
-            lists,
-            keys_list
-        )
+        if not self.is_error() and self.config['status'] == 1:
+            self.fix_config_all()
+            self.save_json('config', self.config)
+            device_auths = self.get_device_auth_details()
 
-    async def ng_check(self, member: rebootpy.PartyMember) -> None:
-        
+            seen_account_ids = set()
+            for entry in device_auths:
+                account_id = entry.get('account_id')
+                if account_id and account_id in seen_account_ids:
+                    raise ValueError('Duplicate Epic Account ID')
+                if account_id:
+                    seen_account_ids.add(account_id)
 
-        if self.bot.config['loglevel'] == 'debug':
-            self.send(
-                f'[NG DEBUG] {f'ng_check called | '
-            f'name={member.display_name} | '
-            f'id={member.id} | '
-            f'bot_id={self.user.id}'}',
-                color=yellow,
-                add_p=self.time_party,
-                add_d=[self.discord_party, self.debug_message]
-            )
-
-        if member.id == self.user.id:
-            if self.bot.config['loglevel'] == 'debug':
-                self.send(
-                    f'[NG DEBUG] {'Skipped: bot itself'}',
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-            return
-
-        user_type = self.get_user_type(member.id)
-        if self.bot.config['loglevel'] == 'debug':
-            self.send(
-                f'[NG DEBUG] {f'User type: {user_type}'}',
-                color=yellow,
-                add_p=self.time_party,
-                add_d=[self.discord_party, self.debug_message]
-            )
-
-        if self.is_ng_name_for(user_type):
-            if self.bot.config['loglevel'] == 'debug':
-                self.send(
-                    f'[NG DEBUG] {'Checking NG name'}',
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
+            for num, config in enumerate(self.config['clients']):
+                client_id = config.get('id')
+                if not isinstance(client_id, str) or not client_id:
+                    client_id = str(uuid.uuid4())
+                    config['id'] = client_id
+                device_auth_details = next(
+                    (entry for entry in device_auths if entry['uuid'] == client_id), {}
                 )
 
-            for ng in self.config['fortnite']['ng_names']:
-                flag = False
+                party_meta = []
+                if config['fortnite']['party']['playlist']:
+                    party_meta.append(partial(
+                        MyClientParty.set_playlist,
+                        playlist=(self.get_config_playlist_id(config['fortnite']['party']['playlist'])
+                                  or config['fortnite']['party']['playlist'])
+                    ))
 
-                if ng['matchmethod'] == 'full' and member.display_name == ng['word']:
-                    flag = True
-                elif ng['matchmethod'] == 'contains' and ng['word'] in member.display_name:
-                    flag = True
-                elif ng['matchmethod'] == 'starts' and member.display_name.startswith(ng['word']):
-                    flag = True
-                elif ng['matchmethod'] == 'ends' and member.display_name.endswith(ng['word']):
-                    flag = True
-
-                if flag:
-                    if self.bot.config['loglevel'] == 'debug':
-                        self.send(
-                            f'[NG DEBUG] {f'NG name matched: {ng["word"]}'}',
-                            color=yellow,
-                            add_p=self.time_party,
-                            add_d=[self.discord_party, self.debug_message]
-                        )
-
-                    functions = await self.get_ng_name_operation(user_id=member.id)
-
-                    for func in functions:
-                        try:
-                            if asyncio.iscoroutinefunction(func):
-                                await func()
-                            else:
-                                func()
-                        except Exception as e:
-                            self.print_exception(e)
-
-                    if self.config['fortnite']['ng_name_reply']:
-                        var = self.variables
-                        var.update({
-                            'member': member,
-                            'member_display_name': member.display_name,
-                            'member_id': member.id
-                        })
-                        text = self.eval_format(
-                            self.config['fortnite']['ng_name_reply'],
-                            var
-                        )
-
-                        if self.party.get_member(member.id) is not None:
-                            await self.party.send(text)
-                        else:
-                            friend = self.get_friend(member.id)
-                            if friend is not None:
-                                await friend.send(text)
-
-        if (
-            self.is_ng_platform_for(user_type)
-            and self.config['fortnite']['ng_platforms'] is not None
-            and member.platform in self.config['fortnite']['ng_platforms']
-        ):
-            if self.bot.config['loglevel'] == 'debug':
-                self.send(
-                    f'[NG DEBUG] {f'NG platform matched: {member.platform}'}',
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-
-            functions = await self.get_ng_platform_operation(user_id=member.id)
-
-            for func in functions:
-                try:
-                    if asyncio.iscoroutinefunction(func):
-                        await func()
+                member_meta = [
+                    partial(
+                        MyClientPartyMember.set_battlepass_info,
+                        has_purchased=True,
+                        level=config['fortnite']['level']
+                    ),
+                    partial(
+                        MyClientPartyMember.set_victory_crowns,
+                        crowns=config['fortnite']['crowns']
+                    )
+                ]
+                items = [
+                    'AthenaCharacter',
+                    'AthenaBackpack',
+                    'AthenaPickaxe',
+                    'AthenaDance'
+                ]
+                for item in items:
+                    conf = self.convert_backend_type(item)
+                    variants = []
+                    if item != 'AthenaDance' and config['fortnite'][f'{conf}_style'] is not None:
+                        for style in config['fortnite'][f'{conf}_style']:
+                            variant = self.get_config_variant(style)
+                            if variant is not None:
+                                variants.extend(variant['variants'])
+                    section = 0
+                    if item == 'AthenaDance':
+                        section = config['fortnite'][f'{conf}_section']
+                    asset = config['fortnite'][conf]
+                    if not asset:
+                        continue
+                    asset = self.get_config_item_id(asset) or asset
+                    match = re.search(r"([^/\\.'\"]+)\.\1(?:['\"])?$", asset)
+                    if match is not None:
+                        asset = match.group(1)
+                    asset_functions = {
+                        'AthenaCharacter': MyClientPartyMember.set_outfit,
+                        'AthenaBackpack': MyClientPartyMember.set_backpack,
+                        'AthenaPickaxe': MyClientPartyMember.set_pickaxe,
+                        'AthenaDance': MyClientPartyMember.set_emote
+                    }
+                    options = {'asset': asset}
+                    if item == 'AthenaDance':
+                        options['section'] = section
                     else:
-                        func()
-                except Exception as e:
-                    self.print_exception(e)
+                        options['variants'] = variants
+                    member_meta.append(partial(asset_functions[item], **options))
 
-            if self.config['fortnite']['ng_platform_reply']:
-                var = self.variables
-                var.update({
-                    'member': member,
-                    'member_display_name': member.display_name,
-                    'member_id': member.id
-                })
-                text = self.eval_format(
-                    self.config['fortnite']['ng_platform_reply'],
-                    var
+                auth = MyAdvancedAuth(
+                    device_id=device_auth_details.get('device_id'),
+                    account_id=device_auth_details.get('account_id'),
+                    secret=device_auth_details.get('secret')
                 )
 
-                if self.party.get_member(member.id) is not None:
-                    await self.party.send(text)
-                else:
-                    friend = self.get_friend(member.id)
-                    if friend is not None:
-                        await friend.send(text)
+                client = Client(
+                    self,
+                    config,
+                    num,
+                    auth=auth,
+                    status=config['fortnite']['status'],
+                    platform=config['fortnite']['platform'],
+                    wait_for_member_meta_in_events=False,
+                    loop=self.loop
+                )
+                client.client_id = client_id
 
-        items = [
-            'AthenaCharacter',
-            'AthenaBackpack',
-            'AthenaPickaxe',
-            'AthenaDance'
-        ]
+                client.default_party_config = rebootpy.DefaultPartyConfig(
+                    cls=MyClientParty,
+                    privacy=config['fortnite']['party']['privacy'].value,
+                    team_change_allowed=config['fortnite']['party']['allow_swap'],
+                    max_size=config['fortnite']['party']['max_size'],
+                    meta=party_meta
+                )
+                client.default_party_member_config = rebootpy.DefaultPartyMemberConfig(
+                    cls=MyClientPartyMember,
+                    meta=member_meta
+                )
+                self.clients.append(client)
 
-        for item in items:
-            conf = self.bot.convert_backend_type(item)
-            config_key = f'ng_{conf}s'
-            target_key = f'ng_{conf}_for'
-            operation_key = f'ng_{conf}_operation'
-            reply_key = f'ng_{conf}_reply'
+            self.save_json('config', self.config)
 
-            configured_items = self.config['fortnite'].get(config_key)
-
-            if self.bot.config['loglevel'] == 'debug':
+            if len(self.clients) == 0:
                 self.send(
-                    f'[NG DEBUG] {f'Checking {item}'}',
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
+                    self.l('no_clients')
                 )
-            if self.bot.config['loglevel'] == 'debug':
-                self.send(
-                    f'[NG DEBUG] {f'Config key: {config_key}'}',
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-            if self.bot.config['loglevel'] == 'debug':
-                self.send(
-                    f'[NG DEBUG] {f'Config items: {configured_items}'}',
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-
-            if not configured_items:
-                if self.bot.config['loglevel'] == 'debug':
-                    self.send(
-                        f'[NG DEBUG] {f'Skipped {item}: no NG items configured'}',
-                        color=yellow,
-                        add_p=self.time_party,
-                        add_d=[self.discord_party, self.debug_message]
-                    )
-                continue
-
-            try:
-                asset = self.asset(item, member)
-            except Exception as e:
-                if self.bot.config['loglevel'] == 'debug':
-                    self.send(
-                        f'[NG DEBUG] {f'Asset retrieval error: {item} | {e!r}'}',
-                        color=yellow,
-                        add_p=self.time_party,
-                        add_d=[self.discord_party, self.debug_message]
-                    )
-                self.print_exception(e)
-                continue
-
-            if self.bot.config['loglevel'] == 'debug':
-                self.send(
-                    f'[NG DEBUG] {f'Member asset: {asset!r}'}',
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-
-            if asset is None:
-                if self.bot.config['loglevel'] == 'debug':
-                    self.send(
-                        f'[NG DEBUG] {f'Skipped {item}: asset is None'}',
-                        color=yellow,
-                        add_p=self.time_party,
-                        add_d=[self.discord_party, self.debug_message]
-                    )
-                continue
-
-            is_target = self.is_for(target_key, user_type)
-            if self.bot.config['loglevel'] == 'debug':
-                self.send(
-                    f'[NG DEBUG] {f'User type: {user_type}'}',
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-            if self.bot.config['loglevel'] == 'debug':
-                self.send(
-                    f'[NG DEBUG] {f'Is target type: {is_target}'}',
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-
-            if not is_target:
-                if self.bot.config['loglevel'] == 'debug':
-                    self.send(
-                        f'[NG DEBUG] {f'Skipped {item}: user type is not targeted'}',
-                        color=yellow,
-                        add_p=self.time_party,
-                        add_d=[self.discord_party, self.debug_message]
-                    )
-                continue
-
-            if item == 'AthenaCharacter':
-                try:
-                    current_item = self.searcher.get_item(asset)
-                    if self.bot.config['loglevel'] == 'debug':
-                        self.send(
-                            f'[NG DEBUG] {f'Searcher result: {current_item!r}'}',
-                            color=yellow,
-                            add_p=self.time_party,
-                            add_d=[self.discord_party, self.debug_message]
-                        )
-
-                    if not isinstance(current_item, dict):
-                        if self.bot.config['loglevel'] == 'debug':
-                            self.send(
-                                f'[NG DEBUG] {'Could not resolve current outfit '
-                            f'from asset: {asset!r}'}',
-                                color=yellow,
-                                add_p=self.time_party,
-                                add_d=[self.discord_party, self.debug_message]
-                            )
-                        continue
-
-                    current_id = current_item.get('id')
-
-                    if self.bot.config['loglevel'] == 'debug':
-                        self.send(
-                            f'[NG DEBUG] {f'Current outfit name: {current_item.get("name")!r}'}',
-                            color=yellow,
-                            add_p=self.time_party,
-                            add_d=[self.discord_party, self.debug_message]
-                        )
-                    if self.bot.config['loglevel'] == 'debug':
-                        self.send(
-                            f'[NG DEBUG] {f'Current outfit ID: {current_id!r}'}',
-                            color=yellow,
-                            add_p=self.time_party,
-                            add_d=[self.discord_party, self.debug_message]
-                        )
-
-                    if not current_id:
-                        if self.bot.config['loglevel'] == 'debug':
-                            self.send(
-                                f'[NG DEBUG] {'Current outfit ID is empty'}',
-                                color=yellow,
-                                add_p=self.time_party,
-                                add_d=[self.discord_party, self.debug_message]
-                            )
-                        continue
-
-                    current_id = current_id.casefold()
-
-                    ng_ids = []
-
-                    for cosmetic in configured_items:
-                        cosmetic_id = self.bot.get_config_item_id(cosmetic)
-
-                        if self.bot.config['loglevel'] == 'debug':
-                            self.send(
-                                f'[NG DEBUG] {f'NG outfit config: {cosmetic!r} | '
-                            f'Parsed ID: {cosmetic_id!r}'}',
-                                color=yellow,
-                                add_p=self.time_party,
-                                add_d=[self.discord_party, self.debug_message]
-                            )
-
-                        if cosmetic_id:
-                            ng_ids.append(cosmetic_id.casefold())
-
-                    if self.bot.config['loglevel'] == 'debug':
-                        self.send(
-                            f'[NG DEBUG] {f'Current outfit ID normalized: {current_id}'}',
-                            color=yellow,
-                            add_p=self.time_party,
-                            add_d=[self.discord_party, self.debug_message]
-                        )
-                    if self.bot.config['loglevel'] == 'debug':
-                        self.send(
-                            f'[NG DEBUG] {f'NG outfit IDs: {ng_ids}'}',
-                            color=yellow,
-                            add_p=self.time_party,
-                            add_d=[self.discord_party, self.debug_message]
-                        )
-
-                    matched = current_id in ng_ids
-                    if self.bot.config['loglevel'] == 'debug':
-                        self.send(
-                            f'[NG DEBUG] {f'Outfit match result: {matched}'}',
-                            color=yellow,
-                            add_p=self.time_party,
-                            add_d=[self.discord_party, self.debug_message]
-                        )
-
-                except Exception as e:
-                    if self.bot.config['loglevel'] == 'debug':
-                        self.send(
-                            f'[NG DEBUG] {f'Outfit comparison error: {e!r}'}',
-                            color=yellow,
-                            add_p=self.time_party,
-                            add_d=[self.discord_party, self.debug_message]
-                        )
-                    self.print_exception(e)
-                    continue
-
+                while True:
+                    await asyncio.sleep(0.1)
             else:
-                ngs = [
-                    ng.lower()
-                    for ng in [
-                        (
-                            self.bot.get_config_item_path(cosmetic)
-                            or cosmetic
-                        )
-                        for cosmetic in configured_items
-                    ]
-                    if ng is not None
+                tasks = [
+                    rebootpy.start_multiple(
+                        self.clients,
+                        shutdown_on_error=False,
+                        error_callback=self.error_callback,
+                        all_ready_callback=self.all_ready_callback
+                    )
                 ]
 
-                if self.bot.config['loglevel'] == 'debug':
-                    self.send(
-                        f'[NG DEBUG] {f'NG paths: {ngs}'}',
-                        color=yellow,
-                        add_p=self.time_party,
-                        add_d=[self.discord_party, self.debug_message]
-                    )
-
-                matched = asset.lower() in ngs
-                if self.bot.config['loglevel'] == 'debug':
-                    self.send(
-                        f'[NG DEBUG] {f'{item} match result: {matched}'}',
-                        color=yellow,
-                        add_p=self.time_party,
-                        add_d=[self.discord_party, self.debug_message]
-                    )
-
-            if not matched:
-                if self.bot.config['loglevel'] == 'debug':
-                    self.send(
-                        f'[NG DEBUG] {f'NO MATCH: {item}'}',
-                        color=yellow,
-                        add_p=self.time_party,
-                        add_d=[self.discord_party, self.debug_message]
-                    )
-                continue
-
-            if self.bot.config['loglevel'] == 'debug':
-                self.send(
-                    f'[NG DEBUG] {f'NG MATCHED: {item}'}',
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-
-            try:
-                functions = await self.get_user_operation_func(
-                    operation_key,
-                    user_id=member.id
-                )
-
-                if self.bot.config['loglevel'] == 'debug':
-                    self.send(
-                        f'[NG DEBUG] {f'Operations: {functions!r}'}',
-                        color=yellow,
-                        add_p=self.time_party,
-                        add_d=[self.discord_party, self.debug_message]
-                    )
-
-                for func in functions:
+                async def starter():
                     try:
-                        if self.bot.config['loglevel'] == 'debug':
-                            self.send(
-                                f'[NG DEBUG] {f'Executing operation: {func}'}',
-                                color=yellow,
-                                add_p=self.time_party,
-                                add_d=[self.discord_party, self.debug_message]
-                            )
-
-                        if asyncio.iscoroutinefunction(func):
-                            await func()
-                        else:
-                            func()
-
+                        await self.discord_client.start(self.config['discord']['token'])
                     except Exception as e:
                         self.print_exception(e)
-
-                if self.config['fortnite'][reply_key]:
-                    var = self.variables
-                    var.update({
-                        'member': member,
-                        'member_display_name': member.display_name,
-                        'member_id': member.id
-                    })
-
-                    text = self.eval_format(
-                        self.config['fortnite'][reply_key],
-                        var
-                    )
-
-                    if self.party.get_member(member.id) is not None:
-                        await self.party.send(text)
-                    else:
-                        friend = self.get_friend(member.id)
-                        if friend is not None:
-                            await friend.send(text)
-
-            except Exception as e:
-                if self.bot.config['loglevel'] == 'debug':
-                    self.send(
-                        f'[NG DEBUG] {f'NG operation error: {e!r}'}',
-                        color=yellow,
-                        add_p=self.time_party,
-                        add_d=[self.discord_party, self.debug_message]
-                    )
-                self.print_exception(e)
-
-
-    async def ng_word_check(self, message: Union[rebootpy.FriendMessage, rebootpy.PartyMessage]) -> bool:
-        if message.author.id == self.user.id:
-            return True
-        if not self.is_ng_word_for(self.get_user_type(message.author.id)):
-            return True
-
-        match = None
-        for ng in self.config['ng_words']:
-            flag = False
-            if ng['matchmethod'] == 'full' and any([message.content == word for word in ng['words']]):
-                for word in ng['words']:
-                    if message.content == word:
-                        match = word
-                        break
-                flag = True
-            elif ng['matchmethod'] == 'contains' and any([word in message.content for word in ng['words']]):
-                for word in ng['words']:
-                    if word in message.content:
-                        match = word
-                        break
-                flag = True
-            elif ng['matchmethod'] == 'starts' and any([message.content.startswith(word) for word in ng['words']]):
-                for word in ng['words']:
-                    if message.content.startswith(word):
-                        match = word
-                        break
-                flag = True
-            elif ng['matchmethod'] == 'ends' and any([message.content.endswith(word) for word in ng['words']]):
-                for word in ng['words']:
-                    if message.content.endswith(word):
-                        match = word
-                        break
-                flag = True
-
-            if flag:
-                if self.user.id not in self.bot.command_stats:
-                    self.bot.command_stats[self.user.id] = {'commands': {}, 'ngs': {}}
-                stats = self.bot.command_stats[self.user.id]
-                if message.author.id not in stats['ngs']:
-                    stats['ngs'][message.author.id] = {}
-                if match not in stats['ngs'][message.author.id]:
-                    stats['ngs'][message.author.id][match] = 0
-                stats['ngs'][message.author.id][match] += 1
-
-                if stats['ngs'][message.author.id][match] >= ng['count']:
-                    functions = await self.get_ng_word_operation(user_id=message.author.id)
-                    for func in functions:
-                        try:
-                            if asyncio.iscoroutinefunction(func):
-                                await func()
-                            else:
-                                func()
-                        except Exception as e:
-                            self.print_exception(e)
-
-                    if self.config['ng_word_reply']:
-                        var = self.variables
-                        var.update({
-                            'message': message,
-                            'author': message.author,
-                            'author_display_name': message.author.display_name,
-                            'author_id': message.author.id
-                        })
-                        text = self.eval_format(
-                            self.config['ng_word_reply'],
-                            var
+                        self.send(
+                            self.l(
+                                'discord_login_failed',
+                                self.config['discord']['token']
+                            ),
+                            add_p=self.time,
+                            file=sys.stderr
                         )
-                        if (self.party.get_member(message.author.id) is not None
-                                and isinstance(message, rebootpy.PartyMessage)):
-                            await self.party.send(text)
-                        else:
-                            friend = self.get_friend(message.author.id)
-                            if friend is not None:
-                                await friend.send(text)
-                return False
-        return True
 
-    async def init_party(self) -> None:
-        if not await self.ensure_party_leader():
-            return
-        party = self.party
-        for member in party.members:
-            if self.party is not party:
-                return
-            if member.id == self.user.id:
-                continue
+                if self.discord_client is not None and self.config['discord']['token']:
+                    tasks.append(starter())
 
-            if self.party_hides.get(self.party.id) is None:
-                self.party_hides[self.party.id] = []
-            for m in self.party.members:
-                if self.party.me.leader and self.is_hide_for(self.get_user_type(m.id)):
-                    self.party_hides[self.party.id].append(m.id)
-            self.party.update_hide_users(self.party_hides[self.party.id])
-
-            await self.ng_check(member)
-
-            if self.is_blacklist(member.id):
-                functions = await self.get_blacklist_operation(user_id=member.id)
-                for func in functions:
-                    try:
-                        if asyncio.iscoroutinefunction(func):
-                            await func()
-                        else:
-                            func()
-                    except Exception as e:
-                        self.print_exception(e)
-            if self.party.get_member(member.id) is None:
-                continue
-
-            if self.is_bot(member.id):
-                functions = await self.get_botlist_operation(user_id=member.id)
-                for func in functions:
-                    try:
-                        if asyncio.iscoroutinefunction(func):
-                            await func()
-                        else:
-                            func()
-                    except Exception as e:
-                        self.print_exception(e)
-
-        if self.party is not party or not await self.ensure_party_leader():
-            return
-        try:
-            await party.refresh_squad_assignments()
-        except rebootpy.HTTPException as error:
-            if getattr(error, 'message_code', None) == 'errors.com.epicgames.social.party.party_not_found':
-                return
-            raise
-        if self.party is not party or not await self.ensure_party_leader():
-            return
-
-        if (self.party.playlist_info[0].lower().strip()
-                != self.config['fortnite']['party']['playlist'].lower().strip()
-                and self.config['fortnite']['party']['playlist']):
-            await self.party.set_playlist(
-                self.bot.get_config_playlist_id(self.config['fortnite']['party']['playlist'])
-            )
-        if self.party.config['privacy'] != getattr(self.config['fortnite']['party']['privacy'], 'value', self.config['fortnite']['party']['privacy']):
-            await self.party.set_privacy(self.config['fortnite']['party']['privacy'])
-
-    def is_valid_party(self, party_or_member: Union[rebootpy.party.PartyBase, rebootpy.PartyMember]) -> bool:
-        if (self.party_id != (
-                party_or_member.id
-                if isinstance(party_or_member, rebootpy.party.PartyBase) else
-                party_or_member.party.id)):
-            return False
-        return True
-
-    def is_most(self) -> str:
-        name = self.user.display_name
-        member_most = self.party.me
-        for member in self.party.members:
-            if member.id in self.bot.loaded_client_ids:
-                if member.id != self.user.id:
-                    name += f"/{member.display_name}"
-                if member.joined_at < member_most.joined_at:
-                    member_most = member
-        if member_most.id == self.user.id:
-            return name
-        return None
-
-    def invite_interval_callback(self) -> None:
-        self.send(
-            self.l('invite_interval')
-        )
-        self.invite_interval = False
-        self.invite_interval_handle = None
-
-    async def rebooter(self) -> None:
-        await asyncio.sleep(self.config['relogin_in'])
-        await self.restart()
-
-    async def ready_init(self) -> bool:
-        try:
-            await self.update_owner()
-        except Exception as e:
-            self.send(
-                (f'{self.format_exception(e)}\n{e}\n'
-                 + self.l(
-                     'error_while_updating_owner'
-                 )),
-                file=sys.stderr
-            )
-        try:
-            await self.update_user_lists()
-        except Exception as e:
-            self.send(
-                (f'{self.format_exception(e)}\n{e}\n'
-                 + self.l(
-                     'error_while_updating_list'
-                 )),
-                file=sys.stderr
-            )
-        try:
-            await self.update_multiple_select_lists()
-        except Exception as e:
-            self.send(
-                (f'{self.format_exception(e)}\n{e}\n'
-                 + self.l(
-                     'error_while_updating_list'
-                 )),
-                file=sys.stderr
-            )
-        self.bot.save_json('config', self.bot.config)
-
-        for pending in self.incoming_pending_friends:
-            if self.is_accept_friend_for(self.get_user_type(pending.id)):
-                await self.accept_request(pending)
-        return True
-
-    async def status_loop(self) -> None:
+                try:
+                    await asyncio.gather(*tasks)
+                except Exception as e:
+                    self.print_exception(e)
         while True:
-            if self.party is not None:
-                await self.send_presence(self.party.construct_presence())
-            await asyncio.sleep(30)
+            await asyncio.sleep(0.1)
 
-    async def generate_device_auth(self) -> None:
-        data = await self.auth.generate_device_auth()
-        self.bot.store_device_auth_details(self.client_id, data)
-
-    async def event_device_auth_generate(self, details: dict) -> None:
-        self.bot.store_device_auth_details(self.client_id, details)
-
-    async def event_device_code_generated(self, link):
-        self.bot.send(self.bot.l('confirm_authorization', link))
-
-    async def event_ready(self) -> None:
-
-        display_name = getattr(self.user, 'display_name', None)
-        if display_name:
-            self.config['display_name'] = display_name
-            self.bot.save_json('config', self.bot.config)
-            self.bot.update_device_auth_display_name(self.client_id, display_name)
-
-        self._is_booting = False
-        self.booted_at = datetime.datetime.now()
-        if self.config['relogin_in']:
-            self.loop.create_task(self.rebooter())
-        self.loop.create_task(self.status_loop())
-
-        try:
-            await self.send_presence(self.party.last_raw_status)
-        except Exception as e:
-            self.debug_print_exception(e)
-
-        self.send(
-            self.l(
-                'ready',
-                self.name()
-            ),
-            color=green,
-            add_p=self.time
-        )
-        ret = await self.exec_event('ready', {**locals(), **self.variables})
-        if ret is False:
-            return
-
-        await self.ready_init()
-
-        meta = self.party.me.meta
-#       print(json.dumps(
-#           meta.get_prop('Default:MpLoadout1_j'),
-#           ensure_ascii=False,
-#           indent=4
-#       ))
-
-    async def event_before_close(self) -> None:
-        self._is_booting = False
-        self.booted_at = None
-        if getattr(self, 'user', None) is None:
-            self.send(
-                self.l(
-                    'close',
-                    self.client_id
-                ),
-                color=green,
-                add_p=lambda x: f'[{self.now()}] [{self.client_id}] {x}'
-            )
-        else:
-            self.send(
-                self.l(
-                    'close',
-                    self.name()
-                ),
-                color=green,
-                add_p=self.time
-            )
-
-    async def event_restart(self) -> None:
-        self.send(
-            self.l(
-                'restart',
-                self.name()
-            ),
-            color=green,
-            add_p=self.time
-        )
-
-
-    async def event_party_join_request(self, request: rebootpy.PartyJoinRequest) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        self.join_requests[request.friend.id] = request
-
-        def remove():
-            if request.friend.id in self.join_requests:
-                self.join_requests.pop(request.friend.id)
-
-        self.loop.call_later((request.expires_at - datetime.datetime.utcnow()).total_seconds(), remove)
-
-        if not self.is_valid_party(request):
-            if self.config['loglevel'] == 'debug':
-                self.send(
-                    self.l(
-                        'ignoring_event_party_id_mismatch',
-                        'party_join_request',
-                        self.party_id,
-                        request.party.id
-                    ),
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-            return
-
-        self.send(
-            self.l(
-                'party_join_request',
-                self.name(request.friend)
-            ),
-            color=blue,
-            add_p=self.time_party,
-            add_d=self.discord_party
-        )
-
-        ret = await self.exec_event('party_join_request', {**locals(), **self.variables})
-        if ret is False:
-            return
-
-    async def event_party_join_request_expire(self, friend: rebootpy.Friend) -> None:
-        if friend.id in self.join_requests:
-            self.join_requests.pop(friend.id)
-
-    async def event_party_invite(self, invitation: rebootpy.ReceivedPartyInvitation) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        self.invites[invitation.sender.id] = invitation
-
-        ret = await self.exec_event('party_invite', {**locals(), **self.variables})
-        if ret is False:
-            return
-
-        if getattr(self, 'party', None) is not None:
-            for member in self.party.members:
-                user_type = self.get_user_type(invitation.sender.id)
-                if (self.is_decline_invite_when(self.get_user_type(member.id))
-                        and user_type not in ['whitelist', 'owner']):
-                    self.send(
-                        self.l(
-                            ('invite_decline_when'
-                             if self.config['loglevel'] == 'normal' else
-                             'invite_decline_when_info'),
-                            self.name(member),
-                            (self.name(invitation.sender)
-                                if user_type == 'user' else
-                                f'{self.name(invitation.sender)}({self.l(user_type)})'),
-                            invitation.party.id
-                        ),
-                        add_p=self.time
-                    )
-                    await invitation.sender.send(str(self.l(
-                        'reply_invite_decline_when'
-                    )))
-                    await invitation.decline()
-                    return
-
-        if (self.invite_interval_handle is not None
-                and self.invite_interval_handle.when() < self.loop.time()):
-            self.invite_interval = False
-            self.invite_interval_handle = None
-
-        if self.is_invite_interval_for(self.get_user_type(invitation.sender.id)) and self.invite_interval:
-            self.send(
-                self.l(
-                    ('invite_decline'
-                        if self.config['loglevel'] == 'normal' else
-                        'invite_decline_info'),
-                    self.name(invitation.sender),
-                    invitation.party.id
-                ),
-                add_p=self.time
-            )
-            await invitation.sender.send(str(self.l(
-                'reply_invite_decline_interval',
-                int(self.invite_interval_handle.when() - self.loop.time()),
-                client=self
-            )))
-            await invitation.decline()
-            if invitation.sender.id in self.invites:
-                self.invites.pop(invitation.sender.id)
-            return
-
-        if self.is_accept_invite_for(self.get_user_type(invitation.sender.id)):
-            self.send(
-                self.l(
-                    ('invite_accept'
-                     if self.config['loglevel'] == 'normal' else
-                     'invite_accept_info'),
-                    self.name(invitation.sender),
-                    invitation.party.id
-                ),
-                add_p=self.time
-            )
-            await invitation.accept()
-            if self.config['fortnite']['invite_interval']:
-                self.invite_interval = True
-                self.invite_interval_handle = self.loop.call_later(
-                    self.config['fortnite']['invite_interval'],
-                    self.invite_interval_callback
-                )
-        else:
-            self.send(
-                self.l(
-                    ('invite_decline'
-                        if self.config['loglevel'] == 'normal' else
-                        'invite_decline_info'),
-                    self.name(invitation.sender),
-                    invitation.party.id
-                ),
-                add_p=self.time
-            )
-            await invitation.decline()
-            if invitation.sender.id in self.invites:
-                self.invites.pop(invitation.sender.id)
-
-    async def event_party_invite_decline(self, friend: rebootpy.Friend) -> None:
-        if friend.id in self.invites:
-            self.invites.pop(friend.id)
-
-    async def event_party_invite_cancel(self, friend: rebootpy.Friend) -> None:
-        if friend.id in self.invites:
-            self.invites.pop(friend.id)
-
-    async def event_friend_request(self, request: Union[rebootpy.IncomingPendingFriend, rebootpy.OutgoingPendingFriend]) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        if request.outgoing:
-            self.send(
-                self.l(
-                    'friend_request_outgoing',
-                    self.name(request)
-                ),
-                add_p=self.time
-            )
-            return
-        self.send(
-            self.l(
-                'friend_request_incoming',
-                self.name(request)
-            ),
-            add_p=self.time
-        )
-
-        ret = await self.exec_event('friend_request', {**locals(), **self.variables})
-        if ret is False:
-            return
-
-        if self.is_accept_friend_for(self.get_user_type(request.id)):
-            await self.accept_request(request)
-        else:
-            self.send(
-                self.l(
-                    'friend_request_decline',
-                    self.name(request)
-                ),
-                add_p=self.time
-            )
-            await self.decline_request(request)
-
-    async def event_friend_add(self, friend: rebootpy.Friend) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        if friend.outgoing:
-            self.send(
-                self.l(
-                    'friend_add_outgoing',
-                    self.name(friend)
-                ),
-                add_p=self.time
-            )
-        else:
-            self.send(
-                self.l(
-                    'friend_add_incoming',
-                    self.name(friend)
-                ),
-                add_p=self.time
-            )
-            if self.is_invitelist(friend.id):
-                self._invitelist[friend.id] = friend
-
-        ret = await self.exec_event('friend_add', {**locals(), **self.variables})
-        if ret is False:
-            return
-
-    async def event_friend_remove(self, friend: rebootpy.Friend) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        self.send(
-            self.l(
-                'friend_remove',
-                self.name(friend)
-            ),
-            add_p=self.time
-        )
-        if self.is_invitelist(friend.id):
-            self._invitelist[friend.id] = self.get_as_user(friend)
-
-        ret = await self.exec_event('friend_remove', {**locals(), **self.variables})
-        if ret is False:
-            return
-
-    async def event_friend_presence(self, before: Optional[rebootpy.Presence], after: rebootpy.Presence) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        friend = after.friend
-        before_online = self._presence_is_online(before)
-        after_online = self._presence_is_online(after)
-        if before_online != after_online:
-            if after_online:
-                await self.exec_event('friend_online', {**locals(), **self.variables})
-            else:
-                await self.exec_event('friend_offline', {**locals(), **self.variables})
-
-    async def event_party_member_join(self, member: rebootpy.PartyMember) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        inviter = None
-        if member.id == self.user.id:
-            invite = discord.utils.find(
-                lambda i: i.sender in self.party.members and i.party.id == self.party.id,
-                self.invites.values()
-            )
-            if invite is not None:
-                inviter = invite.sender
-
-        if not self.is_valid_party(member):
-            if self.config['loglevel'] == 'debug':
-                self.send(
-                    self.l(
-                        'ignoring_event_party_id_mismatch',
-                        'party_member_join',
-                        self.party_id,
-                        member.party.id
-                    ),
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-            return
-
-        name = self.is_most()
-        if name is not None:
-            self.send(
-                self.l(
-                    'party_member_join',
-                    self.name(member),
-                    member.party.member_count
-                ),
-                user_name=name,
-                color=blue,
-                add_p=partial(self.time_party, name=name),
-                add_d=self.discord_party
-            )
-
-        ret = await self.exec_event('party_member_join', {**locals(), **self.variables})
-        if ret is False:
-            return
-
-        if (member.id == self.user.id and self.get_config_item_path(self.config['fortnite']['emote']) is not None
-                and self.emote is None and self.emote_section is None):
-            await self.party.me.change_asset(
-                'AthenaDance',
-                self.get_config_item_path(self.config['fortnite']['emote']),
-                section=self.config['fortnite']['emote_section']
-            )
-
-        if self.party_hides.get(self.party.id) is None:
-            self.party_hides[self.party.id] = []
-        if self.party.me.leader and self.is_hide_for(self.get_user_type(member.id)):
-            self.party_hides[self.party.id].append(member.id)
-        self.party.update_hide_users(self.party_hides[self.party.id])
-
-        await self.ng_check(member)
-
-        if self.party.me.leader and member.id == self.user.id:
-            self.loop.create_task(self.init_party())
-
-        
-        local = locals()
-
-        async def send_party_message(text):
-            content = text.lstrip()
-            prefixes = self.config['fortnite']['prefix'] or []
-
-            if prefixes:
-                for prefix in prefixes:
-                    if content.startswith(prefix):
-                        return
-            elif content:
-                command_name = content.split(maxsplit=1)[0]
-                if command_name in self.commands['commands']:
-                    return
-
-            await self.party.send(text)
-
-        async def send_messages():
-            if member.id == self.user.id or self.is_bot(member.id):
-                return
-
-            if not any(not self.is_bot(m.id) for m in self.party.members):
-                return
-
-            var = self.variables
-            var.update(local)
-            var.update({
-                'member': member,
-                'member_display_name': member.display_name,
-                'member_id': member.id
-            })
-
-            if self.config['fortnite']['join_message']:
-                text = self.eval_format(
-                    '\n'.join(self.config['fortnite']['join_message']),
-                    var
-                )
-                try:
-                    await send_party_message(text)
-                except Exception as e:
-                    self.print_exception(e)
-
-            friend = self.get_friend(member.id)
-            if friend is not None and self.config['fortnite']['join_message_whisper']:
-                text = self.eval_format(
-                    '\n'.join(self.config['fortnite']['join_message_whisper']),
-                    var
-                )
-                try:
-                    await friend.send(text)
-                except Exception as e:
-                    self.print_exception(e)
-
-            if self.config['fortnite']['random_message']:
-                text = self.eval_format(
-                    '\n'.join(
-                        random.choice(self.config['fortnite']['random_message'])
-                    ),
-                    var
-                )
-                try:
-                    await send_party_message(text)
-                    self.send(
-                        self.l(
-                            'random_message',
-                            text
-                        ),
-                        add_p=self.time
-                    )
-                except Exception as e:
-                    self.print_exception(e)
-
-            if friend is not None and self.config['fortnite']['random_message_whisper']:
-                text = self.eval_format(
-                    '\n'.join(
-                        random.choice(self.config['fortnite']['random_message_whisper'])
-                    ),
-                    var
-                )
-                try:
-                    await friend.send(text)
-                    self.send(
-                        self.l(
-                            'random_message',
-                            text
-                        ),
-                        add_p=self.time
-                    )
-                except Exception as e:
-                    self.print_exception(e)
-
-        self.loop.create_task(send_messages())
-
-
-        async def add_members():
-            for member in self.party.members:
-                if member.id == self.user.id or self.has_friend(member.id):
-                    continue
-                pending = self.get_incoming_pending_friend(member.id)
-                if pending is not None:
-                    await self.accept_request(pending)
-                elif (not self.has_friend(member.id)
-                      and not self.is_outgoing_pending(member.id)):
-                    await self.send_friend_request(member)
-
-        if (getattr(self, 'party', None) is not None
-                and self.config['fortnite']['send_friend_request']):
-            self.loop.create_task(add_members())
-
-        await asyncio.sleep(0.1)  
-
-        items = [
-            'AthenaCharacter',
-            'AthenaBackpack',
-            'AthenaPickaxe',
-            'AthenaDance'
-        ]
-        for item in items:
-            conf = self.bot.convert_backend_type(item)
-
-            if (not self.config['fortnite'][f'join_{conf}'] and item == 'AthenaDance'
-                    and self.config['fortnite']['repeat_emote_when_join']):
-                await self.party.me.change_asset(
-                    item,
-                    self.emote,
-                    section=self.emote_section
-                )
-                continue
-
-            if self.config['fortnite'][f'join_{conf}'] is None:
-                continue
-
-            variants = []
-            if item != 'AthenaDance' and self.config['fortnite'][f'join_{conf}_style'] is not None:
-                for style in self.config['fortnite'][f'join_{conf}_style']:
-                    variant = self.get_config_variant(style)
-                    if variant is not None:
-                        variants.extend(variant['variants'])
-
-            section = 0
-            if item == 'AthenaDance':
-                section = self.config['fortnite'][f'join_{conf}_section']
-
-            flag = False
-            if (member.id == self.user.id
-                    and self.config['fortnite'][f'join_{conf}_on'] == 'me'):
-                flag = True
-            elif self.config['fortnite'][f'join_{conf}_on'] == 'user':
-                flag = True
-
-            if flag:
-                await self.party.me.change_asset(
-                    item,
-                    (self.get_config_item_path(self.config['fortnite'][f'join_{conf}'])
-                     or self.config['fortnite'][f'join_{conf}']),
-                    variants=variants,
-                    section=section,
-                    do_point=False
-                )
-
-    async def event_party_member_leave(self, member: rebootpy.PartyMember) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        if not self.is_valid_party(member) and member.id != self.user.id:
-            if self.config['loglevel'] == 'debug':
-                self.send(
-                    self.l(
-                        'ignoring_event_party_id_mismatch',
-                        'party_member_leave',
-                        self.party_id,
-                        member.party.id
-                    ),
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-            return
-
-        name = self.is_most()
-        if name is not None:
-            self.send(
-                self.l(
-                    'party_member_leave',
-                    self.name(member),
-                    member.party.member_count
-                ),
-                user_name=name,
-                color=blue,
-                add_p=partial(self.time_party, name=name),
-                add_d=partial(self.discord_party, name=name)
-            )
-
-        ret = await self.exec_event('party_member_leave', {**locals(), **self.variables})
-        if ret is False:
-            return
-
-        items = [
-            'AthenaCharacter',
-            'AthenaBackpack',
-            'AthenaPickaxe',
-            'AthenaDance'
-        ]
-        for item in items:
-            conf = self.bot.convert_backend_type(item)
-            if not self.config['fortnite'][f'leave_{conf}']:
-                continue
-            if self.config['fortnite'][f'leave_{conf}_on'] == 'user':
-                await self.party.me.change_asset(
-                    item,
-                    (self.get_config_item_path(self.config['fortnite'][f'leave_{conf}'])
-                     or self.config['fortnite'][f'leave_{conf}']),
-                    do_point=False
-                )
-
-    async def event_before_leave_party(self) -> None:
-        if not self.is_ready():
-            return
-
-        if getattr(self, 'party', None) is None:
-            return
-
-        for member in self.party.members:
-            if not self.is_bot(member.id):
-                break
-        else:
-            return
-
-        items = [
-            'AthenaCharacter',
-            'AthenaBackpack',
-            'AthenaPickaxe',
-            'AthenaDance'
-        ]
-        flag = False
-        for item in items:
-            conf = self.bot.convert_backend_type(item)
-            if not self.config['fortnite'][f'leave_{conf}']:
-                continue
-
-            variants = []
-            if item != 'AthenaDance' and self.config['fortnite'][f'leave_{conf}_style'] is not None:
-                for style in self.config['fortnite'][f'leave_{conf}_style']:
-                    variant = self.get_config_variant(style)
-                    if variant is not None:
-                        variants.extend(variant['variants'])
-
-            section = 0
-            if item == 'AthenaDance':
-                section = self.config['fortnite'][f'leave_{conf}_section']
-
-            if self.config['fortnite'][f'leave_{conf}_on'] == 'me':
-                await self.party.me.change_asset(
-                    item,
-                    (self.get_config_item_path(self.config['fortnite'][f'leave_{conf}'])
-                     or self.config['fortnite'][f'leave_{conf}']),
-                    variants=variants,
-                    section=section,
-                    do_point=False
-                )
-                flag = True
-        if flag:
-            await asyncio.sleep(self.config['fortnite']['leave_delay_for'])
-
-    async def event_party_member_confirm(self, confirmation: rebootpy.PartyJoinConfirmation) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        if not self.is_valid_party(confirmation):
-            if self.config['loglevel'] == 'debug':
-                self.send(
-                    self.l(
-                        'ignoring_event_party_id_mismatch',
-                        'party_member_confirm',
-                        self.party_id,
-                        confirmation.party.id
-                    ),
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-            return
-
-        if self.config['loglevel'] != 'normal':
-            self.send(
-                self.l(
-                    'party_member_confirm',
-                    self.name(confirmation.user)
-                ),
-                color=blue,
-                add_p=self.time_party,
-                add_d=self.discord_party
-            )
-
-        ret = await self.exec_event('party_member_confirm', {**locals(), **self.variables})
-        if ret is False:
-            return
-
-        if self.is_accept_join_for(self.get_user_type(confirmation.user.id)):
-            if self.party_hides.get(self.party.id) is None:
-                self.party_hides[self.party.id] = []
-            if self.party.me.leader and self.is_hide_for(self.get_user_type(confirmation.user.id)):
-                self.party_hides[self.party.id].append(confirmation.user.id)
-            self.party.update_hide_users(self.party_hides[self.party.id])
-
-            try:
-                await confirmation.confirm()
-            except rebootpy.HTTPException as e:
-                self.print_exception(e)
-                self.send(
-                    self.l(
-                        'error_while_confirming_join_request'
-                    ),
-                    file=sys.stderr
-                )
-        else:
-            try:
-                await confirmation.reject()
-            except rebootpy.HTTPException as e:
-                self.print_exception(e)
-                self.send(
-                    self.l(
-                        'error_while_rejecting_join_request'
-                    ),
-                    file=sys.stderr
-                )
-
-    async def event_party_member_kick(self, member: rebootpy.PartyMember) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        if not self.is_valid_party(member) and member.id != self.user.id:
-            if self.config['loglevel'] == 'debug':
-                self.send(
-                    self.l(
-                        'ignoring_event_party_id_mismatch',
-                        'party_member_kick',
-                        self.party_id,
-                        member.party.id
-                    ),
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-            return
-
-        name = self.is_most()
-        if name is not None:
-            self.send(
-                self.l(
-                    'party_member_kick',
-                    self.name(self.party.leader),
-                    self.name(member),
-                    member.party.member_count
-                ),
-                user_name=name,
-                color=blue,
-                add_p=partial(self.time_party, name=name),
-                add_d=partial(self.discord_party, name=name)
-            )
-
-        ret = await self.exec_event('party_member_kick', {**locals(), **self.variables})
-        if ret is False:
-            return
-
-    async def event_party_member_promote(self, old_leader: rebootpy.PartyMember, new_leader: rebootpy.PartyMember) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        if not self.is_valid_party(new_leader):
-            if self.config['loglevel'] == 'debug':
-                self.send(
-                    self.l(
-                        'ignoring_event_party_id_mismatch',
-                        'party_member_promote',
-                        self.party_id,
-                        new_leader.party.id
-                    ),
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-            return
-
-        name = self.is_most()
-        if name is not None:
-            self.send(
-                self.l(
-                    'party_member_promote',
-                    self.name(old_leader),
-                    self.name(new_leader)
-                ),
-                user_name=name,
-                color=blue,
-                add_p=partial(self.time_party, name=name),
-                add_d=partial(self.discord_party, name=name)
-            )
-
-        ret = await self.exec_event('party_member_promote', {**locals(), **self.variables})
-        if ret is False:
-            return
-
-        if new_leader.id == self.user.id:
-            if await self.ensure_party_leader(force_refresh=True):
-                await self.init_party()
-
-    async def event_party_update(self, party: rebootpy.ClientParty) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        if not self.is_valid_party(party):
-            if self.config['loglevel'] == 'debug':
-                self.send(
-                    self.l(
-                        'ignoring_event_party_id_mismatch',
-                        'event_party_update',
-                        self.party_id,
-                        party.id
-                    ),
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-            return
-
-        name = self.is_most()
-        if name is not None and self.config['loglevel'] != 'normal':
-            self.send(
-                self.l(
-                    'party_update'
-                ),
-                user_name=name,
-                color=blue,
-                add_p=partial(self.time_party, name=name),
-                add_d=partial(self.discord_party, name=name)
-            )
-
-        ret = await self.exec_event('party_update', {**locals(), **self.variables})
-        if ret is False:
-            return
-
-    async def event_party_playlist_change(self, party: rebootpy.ClientParty, before: tuple, after: tuple) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        if not self.is_valid_party(party):
-            if self.config['loglevel'] == 'debug':
-                self.send(
-                    self.l(
-                        'ignoring_event_party_id_mismatch',
-                        'party_playlist_change',
-                        self.party_id,
-                        party.id
-                    ),
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-            return
-
-        name = self.is_most()
-        if name is not None and self.config['loglevel'] != 'normal':
-            self.send(
-                f'PlaylistID: {after[0]}',
-                user_name=name,
-                color=blue,
-                add_p=partial(self.time_party, name=name),
-                add_d=partial(self.discord_party, name=name)
-            )
-
-    async def event_party_member_update(self, member: rebootpy.PartyMember) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-        if member.id == self.user.id:
-            return
-
-        if not self.is_valid_party(member):
-            if self.config['loglevel'] == 'debug':
-                self.send(
-                    self.l(
-                        'ignoring_event_party_id_mismatch',
-                        'party_playlist_change',
-                        self.party_id,
-                        member.party.id
-                    ),
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-            return
-
-        name = self.is_most()
-        if name is not None and self.config['loglevel'] != 'normal':
-            self.send(
-                self.l(
-                    'party_member_update',
-                    self.name(member)
-                ),
-                user_name=name,
-                color=blue,
-                add_p=partial(self.time_party, name=name),
-                add_d=partial(self.discord_party, name=name)
-            )
-
-        ret = await self.exec_event('party_member_update', {**locals(), **self.variables})
-        if ret is False:
-            return
-
-    async def party_member_asset_change(self, member: rebootpy.PartyMember, item: str, before: str = None, after: str = None) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-        if member.id == self.user.id:
-            return
-
-        if not self.is_valid_party(member):
-            if self.config['loglevel'] == 'debug':
-                self.send(
-                    self.l(
-                        'ignoring_event_party_id_mismatch',
-                        'member_asset_change',
-                        self.party_id,
-                        member.party.id
-                    ),
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self. discord_party, self.debug_message]
-                )
-            return
-
-        await self.ng_check(member)
-
-        asset = self.asset(item, member)
-        name = self.is_most()
-        if (name is not None and self.config['loglevel'] != 'normal'
-                and asset):
-            cosmetic_id = (after or asset).split('/')[-1].split('.')[0].strip("'\"")
-            cosmetic = None
-            for collection in (self.searcher.main_items, self.searcher.sub_items):
-                cosmetic = next((value for value in collection.values()
-                                 if str(value.get('id', '')).casefold() == cosmetic_id.casefold()), None)
-                if cosmetic is not None:
-                    break
-            cosmetic_name = self.name_cosmetic(cosmetic) if cosmetic is not None else cosmetic_id
-            cosmetic_type = (cosmetic.get('type', {}).get('displayValue')
-                             if cosmetic is not None else str(self.bot.l(self.bot.convert_backend_to_key(item))))
-            self.send(
-                f"'{self.name(member)}': {cosmetic_name} ({cosmetic_type})",
-                user_name=name,
-                color=blue,
-                add_p=partial(self.time_party, name=name),
-                add_d=partial(self.discord_party, name=name)
-            )
-
-        attr = f'is_{self.bot.convert_backend_to_key(item)}_mimic_for'
-        attr2 = f'{self.bot.convert_backend_to_key(item)}_mimic'
-        if getattr(self, attr)(self.get_user_type(member.id)) or member.id in getattr(self, attr2):
-            if self.bot.convert_backend_to_key(item) == 'emote' and not asset:
-                return
-
-            attr = f'is_{self.bot.convert_backend_to_key(item)}_lock_for'
-            if not getattr(self, attr)(self.get_user_type(member.id)):
-                await self.party.me.change_asset(
-                    item,
-                    asset=asset or '',
-                    variants=self.variants(item, member),
-                    enlightenment=member.enlightenments[0] if member.enlightenments else None,
-                    section=self.section(member),
-                    do_point=False
-                )
-
-    async def event_party_member_outfit_change(self, member: rebootpy.PartyMember, before: str, after: str) -> None:
-        await self.party_member_asset_change(member, 'AthenaCharacter', before, after)
-
-    async def event_party_member_outfit_variants_change(self, member: rebootpy.PartyMember, before: list, after: list) -> None:
-        await self.party_member_asset_change(member, 'AthenaCharacter', member.outfit, member.outfit)
-
-    async def event_party_member_backpack_change(self, member: rebootpy.PartyMember, before: str, after: str) -> None:
-        await self.party_member_asset_change(member, 'AthenaBackpack', before, after)
-
-    async def event_party_member_backpack_variants_change(self, member: rebootpy.PartyMember, before: list, after: list) -> None:
-        await self.party_member_asset_change(member, 'AthenaBackpack', member.backpack, member.backpack)
-
-    async def event_party_member_pickaxe_variants_change(self, member: rebootpy.PartyMember, before: list, after: list) -> None:
-        await self.party_member_asset_change(member, 'AthenaPickaxe', member.pickaxe, member.pickaxe)
-
-    async def event_party_member_pet_change(self, member: rebootpy.PartyMember, before: str, after: str) -> None:
-        await self.party_member_asset_change(member, 'AthenaPetCarrier', before, after)
-
-    async def event_party_member_pickaxe_change(self, member: rebootpy.PartyMember, before: str, after: str) -> None:
-        await self.party_member_asset_change(member, 'AthenaPickaxe', before, after)
-
-    async def event_party_member_emote_change(self, member: rebootpy.PartyMember, before: str, after: str) -> None:
-        await self.party_member_asset_change(member, 'AthenaDance', before, after)
-
-    async def event_party_member_emoji_change(self, member: rebootpy.PartyMember, before: str, after: str) -> None:
-        await self.party_member_asset_change(member, 'AthenaEmoji', before, after)
-
-    async def event_party_member_zombie(self, member: rebootpy.PartyMember) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        if not self.is_valid_party(member):
-            if self.config['loglevel'] == 'debug':
-                self.send(
-                    self.l(
-                        'ignoring_event_party_id_mismatch',
-                        'party_member_zombie',
-                        self.party_id,
-                        member.party.id
-                    ),
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-            return
-
-        name = self.is_most()
-        if name is not None:
-            self.send(
-                self.l(
-                    'party_member_zombie',
-                    self.name(member)
-                ),
-                user_name=name,
-                color=blue,
-                add_p=partial(self.time_party, name=name),
-                add_d=partial(self.discord_party, name=name)
-            )
-
-        ret = await self.exec_event('party_member_disconnect', {**locals(), **self.variables})
-        if ret is False:
-            return
-
-        if self.party.me.leader and self.config['fortnite']['kick_disconnect']:
-            await member.kick()
-
-    async def event_party_member_in_match_change(self, member: rebootpy.PartyMember, before: bool, after: bool) -> None:
-        if not self.is_ready():
-            await self.wait_until_ready()
-
-        if not self.is_valid_party(member):
-            if self.config['loglevel'] == 'debug':
-                self.send(
-                    self.l(
-                        'ignoring_event_party_id_mismatch',
-                        'party_member_in_match_change',
-                        self.party_id,
-                        member.party.id
-                    ),
-                    color=yellow,
-                    add_p=self.time_party,
-                    add_d=[self.discord_party, self.debug_message]
-                )
-            return
-
-        name = self.is_most()
-        if name is not None and self.config['loglevel'] != 'normal':
-            self.send(
-                self.l(
-                    'party_member_in_match_change',
-                    self.name(member)
-                ),
-                user_name=name,
-                color=blue,
-                add_p=partial(self.time_party, name=name),
-                add_d=partial(self.discord_party, name=name)
-            )
-
-        if (self.party.me.leader and self.config['fortnite']['kick_in_match']
-                and after):
-            await member.kick()
-
-
-    async def event_party_message(self, message: rebootpy.PartyMessage) -> None:
-        try:
-            self.send(
-                self.l('party_message_receive', self.name(message.author), message.content),
-                add_p=self.time_party,
-                add_d=self.discord_party
-            )
-
-            if not self.is_ready():
-                try:
-                    await asyncio.wait_for(self.wait_until_ready(), timeout=20)
-                except asyncio.TimeoutError as e:
-                    self.print_exception(e)
-                    return
-
-            message_party = getattr(message, 'party', None) or getattr(message.author, 'party', None)
-            if message_party is not None and not self.is_valid_party(message_party):
-                if self.config['loglevel'] == 'debug':
-                    self.send(
-                        self.l(
-                            'ignoring_event_party_id_mismatch',
-                            'event_party_message',
-                            self.party_id,
-                            message_party.id
-                        ),
-                        color=yellow,
-                        add_p=self.time_party,
-                        add_d=[self.discord_party, self.debug_message]
-                    )
-                return
-
-            if (self.config['fortnite']['chat_max'] is not None
-                    and self.is_chat_max_for(self.get_user_type(message.author.id))
-                    and len(message.content) > self.config['fortnite']['chat_max']):
-                functions = await self.get_chat_max_operation(user_id=message.author.id)
-                for func in functions:
-                    try:
-                        if asyncio.iscoroutinefunction(func):
-                            await func()
-                        else:
-                            func()
-                    except Exception as e:
-                        self.print_exception(e)
-                return
-
-            if not await self.ng_word_check(message):
-                return
-
-            if not self.is_party_chat_enable_for(self.get_user_type(message.author.id)):
-                return
-
-            mes = MyMessage(self, message)
-            await self.process_command(mes, self.config['fortnite']['prefix'])
-        except Exception as e:
-            self.print_exception(e)
-
-    async def event_friend_message(self, message: rebootpy.FriendMessage) -> None:
-        try:
-            if not self.is_ready():
-                try:
-                    await asyncio.wait_for(self.wait_until_ready(), timeout=20)
-                except asyncio.TimeoutError as e:
-                    self.print_exception(e)
-                    return
-
-            if (self.config['fortnite']['chat_max'] is not None
-                    and self.is_chat_max_for(self.get_user_type(message.author.id))
-                    and len(message.content) > self.config['fortnite']['chat_max']):
-                functions = await self.get_chat_max_operation(user_id=message.author.id)
-                for func in functions:
-                    try:
-                        if asyncio.iscoroutinefunction(func):
-                            await func()
-                        else:
-                            func()
-                    except Exception as e:
-                        self.print_exception(e)
-                return
-
-            if not await self.ng_word_check(message):
-                return
-
-            if not self.is_whisper_enable_for(self.get_user_type(message.author.id)):
-                return
-
-            self.send(
-                message.content,
-                user_name=self.name(message.author),
-                color=magenta,
-                add_p=[lambda x: f'{self.name(message.author)} | {x}', self.time]
-            )
-
-            mes = MyMessage(self, message)
-            await self.process_command(mes, self.config['fortnite']['prefix'])
-        except Exception as e:
-            self.print_exception(e)
-
-    async def show_help(self, command: Command, message: MyMessage) -> None:
-        await message.reply(
-            self.l(
-                'usage',
-                self.eval_format(
-                    command.usage,
-                    {
-                        **self.variables,
-                        **{'name': self.commands['commands'][command.name][0]}
-                    }
-                )
-            )
-        )
-
-    async def call_command(self, command: Command, message: MyMessage) -> None:
-        try:
-            await command.callback(self, message)
-        except rebootpy.ChatError as e:
-            self.debug_print_exception(e)
-        except Exception as e:
-            self.print_exception(e)
-            try:
-                await message.reply(
-                    self.l('error') + f'\n{e.__class__.__name__}'
-                )
-            except rebootpy.ChatError as reply_error:
-                self.debug_print_exception(reply_error)
-
-    async def process_command(self, message: MyMessage, prefixes: Optional[list]) -> None:
+    async def process_command(self, message: MyMessage, *args: Any, **kwargs: Any) -> None:
         if not message.args:
             return
-
-        execute = True
-        prefix_length = 0
-        if prefixes:
-            for prefix in prefixes:
-                if message.content.startswith(prefix):
-                    prefix_length = len(prefix)
-                    break
-            else:
-                execute = False
-        content = message.content[prefix_length:]
-        args = re.split(r'\s', content)
-
-        select = self.select.get(message.author.id)
-        if select is not None:
-            selection = message.content.strip()
-            if selection.isdigit():
-                num = int(selection) - 1
-                if not 0 <= num < len(select['variables']):
-                    await message.reply(self.l('please_enter_valid_number'))
-                    return
-                self.select.pop(message.author.id, None)
-                variables = {**select['globals'], **select['variables'][num]}
-                result, stdout, stderr = await self.bot.aexec(select['exec'], variables)
-                if stdout:
-                    print(stdout, end='', flush=True)
-                if stderr:
-                    print(stderr, end='', flush=True)
-                return
-            self.select.pop(message.author.id, None)
-
-        async def replies():
-            flag = False
-            if self.replies['prefix_to_replies']:
-                if execute:
-                    flag = True
-            else:
-                flag = True
-
-            if not flag:
-                return False
-
-            for word in self.replies['replies']:
-                if word in self.disabled_replies or not word.get('word'):
-                    continue
-
-                flag = False
-                if word['matchmethod'] == 'full' and word['word'] == content:
-                    flag = True
-                elif word['matchmethod'] == 'contains' and word['word'] in content:
-                    flag = True
-                elif word['matchmethod'] == 'starts' and content.startswith(word['word']):
-                    flag = True
-                elif word['matchmethod'] == 'ends' and content.endswith(word['word']):
-                    flag = True
-                if flag:
-                    def remove():
-                        if word in self.disabled_replies:
-                            self.disabled_replies.remove(word)
-
-                    var = self.variables
-                    var.update({
-                        'message': message,
-                        'author': message.author,
-                        'author_display_name': message.author.display_name,
-                        'author_id': message.author.id
-                    })
-                    text = self.eval_format('\n'.join(word['reply']), var)
-                    if text is None or not str(text).strip():
-                        continue
-                    if word['ct']:
-                        self.disabled_replies.append(word)
-                        self.loop.call_later(
-                            word['ct'],
-                            remove
-                        )
-                    await message.reply(text)
-                    return True
-            return False
-
-        if self.replies['run_when'] == 'before_command':
-            if await replies():
-                return
-
-        executed = False
-        if execute:
-            message.prev = self.prev.get(message.author.id)
-            arg = args[0]
-            if self.config['case_insensitive']:
-                arg = jaconv.kata2hira(arg.lower())
-            if self.config['convert_kanji']:
-                arg = self.bot.converter.do(arg)
-
-            async def missing_permission():
-                await message.reply(
-                    self.l('missing_permission')
-                )
-                if not message.is_discord_message():
-                    functions = await self.get_permission_command_operation(user_id=message.author.id)
-                    for func in functions:
-                        try:
-                            if asyncio.iscoroutinefunction(func):
-                                await func()
-                            else:
-                                func()
-                        except Exception as e:
-                            self.print_exception(e)
-
-            async def custom_commands():
-                for command in self.custom_commands['commands']:
-                    if command['word'] == content:
-                        if message.user_type in command['allow_for']:
-                            try:
-                                var = self.variables
-                                var.update({
-                                    'message': message,
-                                    'author': message.author,
-                                    'author_display_name': message.author.display_name,
-                                    'author_id': message.author.id
-                                })
-                                await self.bot.aexec('\n'.join(command['run']), var)
-                            except Exception as e:
-                                self.debug_print_exception(e)
-                                for line in command['run']:
-                                    try:
-                                        var = self.variables
-                                        var.update({
-                                            'message': message,
-                                            'author': message.author,
-                                            'author_display_name': message.author.display_name,
-                                            'author_id': message.author.id
-                                        })
-                                        await self.bot.aexec(line, var)
-                                    except Exception as e:
-                                        self.debug_print_exception(e)
-                                        mes = DummyMessage(self, message, content=line)
-                                        await self.process_command(MyMessage(self, mes), None)
-                                        if self.config['loglevel'] == 'debug':
-                                            self.send(
-                                                mes.result,
-                                                color=yellow
-                                            )
-                        else:
-                            await missing_permission()
-                        return True
-                return False
-
-            if self.custom_commands['run_when'] == 'before_command':
-                if await custom_commands():
-                    return
-
-            tasks = []
-            for identifier, command in self.all_commands.items():
-                try:
-                    if command.discord_required and self.discord_client is None:
-                        continue
-
-                    words = self.commands['commands'][identifier]
-                    if self.config['case_insensitive']:
-                        words = [jaconv.kata2hira(word.lower()) for word in words]
-                    if self.config['convert_kanji']:
-                        words = [self.bot.converter.do(word) for word in words]
-                    if arg in words:
-                        executed = True
-                        if (message.user_type == 'owner'
-                                or (identifier.lower() in self.whitelist_commands
-                                    and message.user_type in ['owner', 'whitelist'])
-                                or identifier.lower() in self.user_commands):
-                            tasks.append(
-                                self.loop.create_task(self.call_command(command, message))
-                            )
-
-                            if self.user.id not in self.bot.command_stats:
-                                self.bot.command_stats[self.user.id] = {'commands': {}, 'ngs': {}}
-                            stats = self.bot.command_stats[self.user.id]
-                            if str(message.author.id) not in stats['commands']:
-                                stats['commands'][str(message.author.id)] = {}
-                            if identifier not in stats['commands'][str(message.author.id)]:
-                                stats['commands'][str(message.author.id)][identifier] = 0
-                            stats['commands'][str(message.author.id)][identifier] += 1
-                        else:
-                            await missing_permission()
-                        break
-                except KeyError as e:
-                    self.debug_print_exception(e)
-
-            if len(tasks) > 0:
-                await asyncio.gather(*tasks)
-
-            if not executed and self.custom_commands['run_when'] == 'after_command':
-                if await custom_commands():
-                    return
-
-            self.prev[message.author.id] = message
-
-        execute_item_search = message.user_type == 'owner'
-        if not execute_item_search:
-            if self.commands['prefix_to_item_search']:
-                execute_item_search = execute
-            else:
-                execute_item_search = True
-        if self.replies['run_when'] == 'after_command':
-            if await replies():
-                return
-
-        if not executed and execute_item_search:
-            lookup_value = content.strip().casefold()
-            exact_cosmetic = None
-            for collection in (self.searcher.main_items, self.searcher.sub_items):
-                for cosmetic in collection.values():
-                    item_id = str(cosmetic.get('id') or '')
-                    item_name = str(cosmetic.get('name') or '')
-                    if item_id.casefold() == lookup_value:
-                        exact_cosmetic = cosmetic
-                        break
-                    if item_name.casefold() == lookup_value:
-                        exact_cosmetic = cosmetic
-                        break
-                if exact_cosmetic is not None:
-                    break
-
-            if exact_cosmetic is None:
-                for item, prefix in self.bot.BACKEND_TO_ID_CONVERTER.items():
-                    if args[0].casefold().startswith(f'{prefix}_'.casefold()):
-                        if (message.user_type == 'owner'
-                                or (f'{prefix}_'.lower() in self.whitelist_commands
-                                    and message.user_type in ['owner', 'whitelist'])
-                                or f'{prefix}_'.lower() in self.user_commands):
-                            key = self.bot.convert_backend_to_key(item)
-                            attr = f'is_{key}_lock_for'
-                            if getattr(self, attr)(message.user_type):
-                                await message.reply(self.l('cosmetic_locked'))
-                                return
-                            asset_id = args[0].replace('/', '').replace('\\', '')
-                            await self.party.me.change_asset(item, asset_id)
-                            localized = self.localized_cosmetic(asset_id)
-                            display_name = localized.get('name', asset_id) if localized else asset_id
-                            display_type = (localized.get('type', {}).get('displayValue')
-                                            if localized and isinstance(localized.get('type'), dict)
-                                            else None) or self.bot.l(key)
-                            await message.reply(
-                                self.l('set_to', display_type, display_name)
-                            )
-                        else:
-                            await message.reply(self.l('missing_permission'))
-                            if not message.is_discord_message():
-                                functions = await self.get_permission_command_operation(user_id=message.author.id)
-                                for func in functions:
-                                    try:
-                                        if asyncio.iscoroutinefunction(func):
-                                            await func()
-                                        else:
-                                            func()
-                                    except Exception as e:
-                                        self.print_exception(e)
-                        return
-
-            if args[0].lower().startswith('playlist_'):
-                if (message.user_type == 'owner'
-                        or (f'playlist_' in self.whitelist_commands
-                            and message.user_type in ['owner', 'whitelist'])
-                        or f'playlist_' in self.user_commands):
-                    if not await self.ensure_party_leader():
-                        await message.reply(
-                            self.l('not_a_party_leader')
-                        )
-                        return
-                    try:
-                        await self.party.set_playlist(args[0])
-                    except rebootpy.Forbidden:
-                        await message.reply(
-                            self.l('not_a_party_leader')
-                        )
-                        return
-                    await message.reply(
-                        self.l(
-                            'set_to',
-                            self.bot.l('playlist'),
-                            args[0]
-                        )
-                    )
-                else:
-                    await message.reply(
-                        self.l('missing_permission')
-                    )
-                    if not message.is_discord_message():
-                        functions = await self.get_permission_command_operation(user_id=message.author.id)
-                        for func in functions:
-                            try:
-                                if asyncio.iscoroutinefunction(func):
-                                    await func()
-                                else:
-                                    func()
-                            except Exception as e:
-                                self.print_exception(e)
-                return
-
-            if (message.user_type == 'owner'
-                    or ('item_search' in self.whitelist_commands
-                        and message.user_type in ['owner', 'whitelist'])
-                    or 'item_search' in self.user_commands):
-                async def set_cosmetic(cosmetic):
-                    item = cosmetic["type"]["backendValue"]
-                    attr = f'is_{self.bot.convert_backend_to_key(item)}_lock_for'
-                    if getattr(self, attr)(message.user_type):
-                        await message.reply(
-                            self.l('cosmetic_locked')
-                        )
-                        return
-                    await self.party.me.change_asset(item, cosmetic['id'])
-                    localized = self.localized_cosmetic(cosmetic['id']) or cosmetic
-                    await message.reply(
-                        self.l(
-                            'set_to',
-                            localized.get('type', {}).get('displayValue') or cosmetic['type']['displayValue'],
-                            self.name_cosmetic(localized)
-                        )
-                    )
-
-                cosmetics = ([exact_cosmetic] if exact_cosmetic is not None
-                             else self.searcher.search_item_name_id(content))
-
-                if self.config['search_max'] and len(cosmetics) > self.config['search_max']:
-                    await message.reply(
-                        self.l('too_many', self.l('item'), len(cosmetics))
-                    )
-                    return
-
-                if len(cosmetics) == 0:
-                    return
-
-                if len(cosmetics) == 1:
-                    await set_cosmetic(cosmetics[0])
-                else:
-                    self.select[message.author.id] = {
-                        'exec': 'await set_cosmetic(cosmetic)',
-                        'globals': {**globals(), **locals()},
-                        'variables': [
-                            {'cosmetic': cosmetic}
-                            for cosmetic in cosmetics
-                        ]
-                    }
-                    await message.reply(
-                        ('\n'.join([f"{num}. {self.name_cosmetic(cosmetic)} ({cosmetic['type']['displayValue']})"
-                                    for num, cosmetic in enumerate(cosmetics, 1)])
-                        + '\n' + self.l('enter_number_to_select', self.l('item')))
-                    )
+        for client in self.clients:
+            message.client = client
+            self.loop.create_task(client.process_command(message, None))

@@ -2328,33 +2328,46 @@ class Client(rebootpy.Client):
         )
 
     async def ng_check(self, member: rebootpy.PartyMember) -> None:
-        def debug(message):
-            client_loglevel = self.config.get('loglevel')
-            bot_loglevel = self.bot.config.get('loglevel') if self.bot.config else None
-            if client_loglevel == 'debug' or bot_loglevel == 'debug':
+        
+
+        if self.bot.config['loglevel'] == 'debug':
+            self.send(
+                f'[NG DEBUG] {f'ng_check called | '
+            f'name={member.display_name} | '
+            f'id={member.id} | '
+            f'bot_id={self.user.id}'}',
+                color=yellow,
+                add_p=self.time_party,
+                add_d=[self.discord_party, self.debug_message]
+            )
+
+        if member.id == self.user.id:
+            if self.bot.config['loglevel'] == 'debug':
                 self.send(
-                    f'[NG DEBUG] {message}',
+                    f'[NG DEBUG] {'Skipped: bot itself'}',
                     color=yellow,
                     add_p=self.time_party,
                     add_d=[self.discord_party, self.debug_message]
                 )
-
-        debug(
-            f'ng_check called | '
-            f'name={member.display_name} | '
-            f'id={member.id} | '
-            f'bot_id={self.user.id}'
-        )
-
-        if member.id == self.user.id:
-            debug('Skipped: bot itself')
             return
 
         user_type = self.get_user_type(member.id)
-        debug(f'User type: {user_type}')
+        if self.bot.config['loglevel'] == 'debug':
+            self.send(
+                f'[NG DEBUG] {f'User type: {user_type}'}',
+                color=yellow,
+                add_p=self.time_party,
+                add_d=[self.discord_party, self.debug_message]
+            )
 
         if self.is_ng_name_for(user_type):
-            debug('Checking NG name')
+            if self.bot.config['loglevel'] == 'debug':
+                self.send(
+                    f'[NG DEBUG] {'Checking NG name'}',
+                    color=yellow,
+                    add_p=self.time_party,
+                    add_d=[self.discord_party, self.debug_message]
+                )
 
             for ng in self.config['fortnite']['ng_names']:
                 flag = False
@@ -2369,7 +2382,13 @@ class Client(rebootpy.Client):
                     flag = True
 
                 if flag:
-                    debug(f'NG name matched: {ng["word"]}')
+                    if self.bot.config['loglevel'] == 'debug':
+                        self.send(
+                            f'[NG DEBUG] {f'NG name matched: {ng["word"]}'}',
+                            color=yellow,
+                            add_p=self.time_party,
+                            add_d=[self.discord_party, self.debug_message]
+                        )
 
                     functions = await self.get_ng_name_operation(user_id=member.id)
 
@@ -2406,7 +2425,13 @@ class Client(rebootpy.Client):
             and self.config['fortnite']['ng_platforms'] is not None
             and member.platform in self.config['fortnite']['ng_platforms']
         ):
-            debug(f'NG platform matched: {member.platform}')
+            if self.bot.config['loglevel'] == 'debug':
+                self.send(
+                    f'[NG DEBUG] {f'NG platform matched: {member.platform}'}',
+                    color=yellow,
+                    add_p=self.time_party,
+                    add_d=[self.discord_party, self.debug_message]
+                )
 
             functions = await self.get_ng_platform_operation(user_id=member.id)
 
@@ -2454,54 +2479,142 @@ class Client(rebootpy.Client):
 
             configured_items = self.config['fortnite'].get(config_key)
 
-            debug(f'Checking {item}')
-            debug(f'Config key: {config_key}')
-            debug(f'Config items: {configured_items}')
+            if self.bot.config['loglevel'] == 'debug':
+                self.send(
+                    f'[NG DEBUG] {f'Checking {item}'}',
+                    color=yellow,
+                    add_p=self.time_party,
+                    add_d=[self.discord_party, self.debug_message]
+                )
+            if self.bot.config['loglevel'] == 'debug':
+                self.send(
+                    f'[NG DEBUG] {f'Config key: {config_key}'}',
+                    color=yellow,
+                    add_p=self.time_party,
+                    add_d=[self.discord_party, self.debug_message]
+                )
+            if self.bot.config['loglevel'] == 'debug':
+                self.send(
+                    f'[NG DEBUG] {f'Config items: {configured_items}'}',
+                    color=yellow,
+                    add_p=self.time_party,
+                    add_d=[self.discord_party, self.debug_message]
+                )
 
             if not configured_items:
-                debug(f'Skipped {item}: no NG items configured')
+                if self.bot.config['loglevel'] == 'debug':
+                    self.send(
+                        f'[NG DEBUG] {f'Skipped {item}: no NG items configured'}',
+                        color=yellow,
+                        add_p=self.time_party,
+                        add_d=[self.discord_party, self.debug_message]
+                    )
                 continue
 
             try:
                 asset = self.asset(item, member)
             except Exception as e:
-                debug(f'Asset retrieval error: {item} | {e!r}')
+                if self.bot.config['loglevel'] == 'debug':
+                    self.send(
+                        f'[NG DEBUG] {f'Asset retrieval error: {item} | {e!r}'}',
+                        color=yellow,
+                        add_p=self.time_party,
+                        add_d=[self.discord_party, self.debug_message]
+                    )
                 self.print_exception(e)
                 continue
 
-            debug(f'Member asset: {asset!r}')
+            if self.bot.config['loglevel'] == 'debug':
+                self.send(
+                    f'[NG DEBUG] {f'Member asset: {asset!r}'}',
+                    color=yellow,
+                    add_p=self.time_party,
+                    add_d=[self.discord_party, self.debug_message]
+                )
 
             if asset is None:
-                debug(f'Skipped {item}: asset is None')
+                if self.bot.config['loglevel'] == 'debug':
+                    self.send(
+                        f'[NG DEBUG] {f'Skipped {item}: asset is None'}',
+                        color=yellow,
+                        add_p=self.time_party,
+                        add_d=[self.discord_party, self.debug_message]
+                    )
                 continue
 
             is_target = self.is_for(target_key, user_type)
-            debug(f'User type: {user_type}')
-            debug(f'Is target type: {is_target}')
+            if self.bot.config['loglevel'] == 'debug':
+                self.send(
+                    f'[NG DEBUG] {f'User type: {user_type}'}',
+                    color=yellow,
+                    add_p=self.time_party,
+                    add_d=[self.discord_party, self.debug_message]
+                )
+            if self.bot.config['loglevel'] == 'debug':
+                self.send(
+                    f'[NG DEBUG] {f'Is target type: {is_target}'}',
+                    color=yellow,
+                    add_p=self.time_party,
+                    add_d=[self.discord_party, self.debug_message]
+                )
 
             if not is_target:
-                debug(f'Skipped {item}: user type is not targeted')
+                if self.bot.config['loglevel'] == 'debug':
+                    self.send(
+                        f'[NG DEBUG] {f'Skipped {item}: user type is not targeted'}',
+                        color=yellow,
+                        add_p=self.time_party,
+                        add_d=[self.discord_party, self.debug_message]
+                    )
                 continue
 
             if item == 'AthenaCharacter':
                 try:
                     current_item = self.searcher.get_item(asset)
-                    debug(f'Searcher result: {current_item!r}')
+                    if self.bot.config['loglevel'] == 'debug':
+                        self.send(
+                            f'[NG DEBUG] {f'Searcher result: {current_item!r}'}',
+                            color=yellow,
+                            add_p=self.time_party,
+                            add_d=[self.discord_party, self.debug_message]
+                        )
 
                     if not isinstance(current_item, dict):
-                        debug(
-                            'Could not resolve current outfit '
-                            f'from asset: {asset!r}'
-                        )
+                        if self.bot.config['loglevel'] == 'debug':
+                            self.send(
+                                f'[NG DEBUG] {'Could not resolve current outfit '
+                            f'from asset: {asset!r}'}',
+                                color=yellow,
+                                add_p=self.time_party,
+                                add_d=[self.discord_party, self.debug_message]
+                            )
                         continue
 
                     current_id = current_item.get('id')
 
-                    debug(f'Current outfit name: {current_item.get("name")!r}')
-                    debug(f'Current outfit ID: {current_id!r}')
+                    if self.bot.config['loglevel'] == 'debug':
+                        self.send(
+                            f'[NG DEBUG] {f'Current outfit name: {current_item.get("name")!r}'}',
+                            color=yellow,
+                            add_p=self.time_party,
+                            add_d=[self.discord_party, self.debug_message]
+                        )
+                    if self.bot.config['loglevel'] == 'debug':
+                        self.send(
+                            f'[NG DEBUG] {f'Current outfit ID: {current_id!r}'}',
+                            color=yellow,
+                            add_p=self.time_party,
+                            add_d=[self.discord_party, self.debug_message]
+                        )
 
                     if not current_id:
-                        debug('Current outfit ID is empty')
+                        if self.bot.config['loglevel'] == 'debug':
+                            self.send(
+                                f'[NG DEBUG] {'Current outfit ID is empty'}',
+                                color=yellow,
+                                add_p=self.time_party,
+                                add_d=[self.discord_party, self.debug_message]
+                            )
                         continue
 
                     current_id = current_id.casefold()
@@ -2511,22 +2624,50 @@ class Client(rebootpy.Client):
                     for cosmetic in configured_items:
                         cosmetic_id = self.bot.get_config_item_id(cosmetic)
 
-                        debug(
-                            f'NG outfit config: {cosmetic!r} | '
-                            f'Parsed ID: {cosmetic_id!r}'
-                        )
+                        if self.bot.config['loglevel'] == 'debug':
+                            self.send(
+                                f'[NG DEBUG] {f'NG outfit config: {cosmetic!r} | '
+                            f'Parsed ID: {cosmetic_id!r}'}',
+                                color=yellow,
+                                add_p=self.time_party,
+                                add_d=[self.discord_party, self.debug_message]
+                            )
 
                         if cosmetic_id:
                             ng_ids.append(cosmetic_id.casefold())
 
-                    debug(f'Current outfit ID normalized: {current_id}')
-                    debug(f'NG outfit IDs: {ng_ids}')
+                    if self.bot.config['loglevel'] == 'debug':
+                        self.send(
+                            f'[NG DEBUG] {f'Current outfit ID normalized: {current_id}'}',
+                            color=yellow,
+                            add_p=self.time_party,
+                            add_d=[self.discord_party, self.debug_message]
+                        )
+                    if self.bot.config['loglevel'] == 'debug':
+                        self.send(
+                            f'[NG DEBUG] {f'NG outfit IDs: {ng_ids}'}',
+                            color=yellow,
+                            add_p=self.time_party,
+                            add_d=[self.discord_party, self.debug_message]
+                        )
 
                     matched = current_id in ng_ids
-                    debug(f'Outfit match result: {matched}')
+                    if self.bot.config['loglevel'] == 'debug':
+                        self.send(
+                            f'[NG DEBUG] {f'Outfit match result: {matched}'}',
+                            color=yellow,
+                            add_p=self.time_party,
+                            add_d=[self.discord_party, self.debug_message]
+                        )
 
                 except Exception as e:
-                    debug(f'Outfit comparison error: {e!r}')
+                    if self.bot.config['loglevel'] == 'debug':
+                        self.send(
+                            f'[NG DEBUG] {f'Outfit comparison error: {e!r}'}',
+                            color=yellow,
+                            add_p=self.time_party,
+                            add_d=[self.discord_party, self.debug_message]
+                        )
                     self.print_exception(e)
                     continue
 
@@ -2543,16 +2684,40 @@ class Client(rebootpy.Client):
                     if ng is not None
                 ]
 
-                debug(f'NG paths: {ngs}')
+                if self.bot.config['loglevel'] == 'debug':
+                    self.send(
+                        f'[NG DEBUG] {f'NG paths: {ngs}'}',
+                        color=yellow,
+                        add_p=self.time_party,
+                        add_d=[self.discord_party, self.debug_message]
+                    )
 
                 matched = asset.lower() in ngs
-                debug(f'{item} match result: {matched}')
+                if self.bot.config['loglevel'] == 'debug':
+                    self.send(
+                        f'[NG DEBUG] {f'{item} match result: {matched}'}',
+                        color=yellow,
+                        add_p=self.time_party,
+                        add_d=[self.discord_party, self.debug_message]
+                    )
 
             if not matched:
-                debug(f'NO MATCH: {item}')
+                if self.bot.config['loglevel'] == 'debug':
+                    self.send(
+                        f'[NG DEBUG] {f'NO MATCH: {item}'}',
+                        color=yellow,
+                        add_p=self.time_party,
+                        add_d=[self.discord_party, self.debug_message]
+                    )
                 continue
 
-            debug(f'NG MATCHED: {item}')
+            if self.bot.config['loglevel'] == 'debug':
+                self.send(
+                    f'[NG DEBUG] {f'NG MATCHED: {item}'}',
+                    color=yellow,
+                    add_p=self.time_party,
+                    add_d=[self.discord_party, self.debug_message]
+                )
 
             try:
                 functions = await self.get_user_operation_func(
@@ -2560,11 +2725,23 @@ class Client(rebootpy.Client):
                     user_id=member.id
                 )
 
-                debug(f'Operations: {functions!r}')
+                if self.bot.config['loglevel'] == 'debug':
+                    self.send(
+                        f'[NG DEBUG] {f'Operations: {functions!r}'}',
+                        color=yellow,
+                        add_p=self.time_party,
+                        add_d=[self.discord_party, self.debug_message]
+                    )
 
                 for func in functions:
                     try:
-                        debug(f'Executing operation: {func}')
+                        if self.bot.config['loglevel'] == 'debug':
+                            self.send(
+                                f'[NG DEBUG] {f'Executing operation: {func}'}',
+                                color=yellow,
+                                add_p=self.time_party,
+                                add_d=[self.discord_party, self.debug_message]
+                            )
 
                         if asyncio.iscoroutinefunction(func):
                             await func()
@@ -2595,7 +2772,13 @@ class Client(rebootpy.Client):
                             await friend.send(text)
 
             except Exception as e:
-                debug(f'NG operation error: {e!r}')
+                if self.bot.config['loglevel'] == 'debug':
+                    self.send(
+                        f'[NG DEBUG] {f'NG operation error: {e!r}'}',
+                        color=yellow,
+                        add_p=self.time_party,
+                        add_d=[self.discord_party, self.debug_message]
+                    )
                 self.print_exception(e)
 
 
