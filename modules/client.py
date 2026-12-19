@@ -2328,12 +2328,37 @@ class Client(rebootpy.Client):
         )
 
     async def ng_check(self, member: rebootpy.PartyMember) -> None:
+        def debug(message):
+            client_loglevel = self.config.get('loglevel')
+            bot_loglevel = self.bot.config.get('loglevel') if self.bot.config else None
+            if client_loglevel == 'debug' or bot_loglevel == 'debug':
+                self.send(
+                    f'[NG DEBUG] {message}',
+                    color=yellow,
+                    add_p=self.time_party,
+                    add_d=[self.discord_party, self.debug_message]
+                )
+
+        debug(
+            f'ng_check called | '
+            f'name={member.display_name} | '
+            f'id={member.id} | '
+            f'bot_id={self.user.id}'
+        )
+
         if member.id == self.user.id:
+            debug('Skipped: bot itself')
             return
 
-        if self.is_ng_name_for(self.get_user_type(member.id)):
+        user_type = self.get_user_type(member.id)
+        debug(f'User type: {user_type}')
+
+        if self.is_ng_name_for(user_type):
+            debug('Checking NG name')
+
             for ng in self.config['fortnite']['ng_names']:
                 flag = False
+
                 if ng['matchmethod'] == 'full' and member.display_name == ng['word']:
                     flag = True
                 elif ng['matchmethod'] == 'contains' and ng['word'] in member.display_name:
@@ -2344,7 +2369,10 @@ class Client(rebootpy.Client):
                     flag = True
 
                 if flag:
+                    debug(f'NG name matched: {ng["word"]}')
+
                     functions = await self.get_ng_name_operation(user_id=member.id)
+
                     for func in functions:
                         try:
                             if asyncio.iscoroutinefunction(func):
@@ -2365,6 +2393,7 @@ class Client(rebootpy.Client):
                             self.config['fortnite']['ng_name_reply'],
                             var
                         )
+
                         if self.party.get_member(member.id) is not None:
                             await self.party.send(text)
                         else:
@@ -2372,10 +2401,15 @@ class Client(rebootpy.Client):
                             if friend is not None:
                                 await friend.send(text)
 
-        if (self.is_ng_platform_for(self.get_user_type(member.id))
-                and self.config['fortnite']['ng_platforms'] is not None
-                and member.platform in self.config['fortnite']['ng_platforms']):
+        if (
+            self.is_ng_platform_for(user_type)
+            and self.config['fortnite']['ng_platforms'] is not None
+            and member.platform in self.config['fortnite']['ng_platforms']
+        ):
+            debug(f'NG platform matched: {member.platform}')
+
             functions = await self.get_ng_platform_operation(user_id=member.id)
+
             for func in functions:
                 try:
                     if asyncio.iscoroutinefunction(func):
@@ -2396,6 +2430,7 @@ class Client(rebootpy.Client):
                     self.config['fortnite']['ng_platform_reply'],
                     var
                 )
+
                 if self.party.get_member(member.id) is not None:
                     await self.party.send(text)
                 else:
@@ -2409,44 +2444,160 @@ class Client(rebootpy.Client):
             'AthenaPickaxe',
             'AthenaDance'
         ]
+
         for item in items:
             conf = self.bot.convert_backend_type(item)
-            if not self.config['fortnite'][f'ng_{conf}s'] or self.asset(item, member) is None:
+            config_key = f'ng_{conf}s'
+            target_key = f'ng_{conf}_for'
+            operation_key = f'ng_{conf}_operation'
+            reply_key = f'ng_{conf}_reply'
+
+            configured_items = self.config['fortnite'].get(config_key)
+
+            debug(f'Checking {item}')
+            debug(f'Config key: {config_key}')
+            debug(f'Config items: {configured_items}')
+
+            if not configured_items:
+                debug(f'Skipped {item}: no NG items configured')
                 continue
-            ngs = [ng.lower() for ng in [
-                (self.bot.get_config_item_path(cosmetic)
-                 or cosmetic)
-                for cosmetic in self.config['fortnite'][f'ng_{conf}s']
-            ] if ng is not None]
-            if (self.is_for(f'ng_{conf}_for', self.get_user_type(member.id))
-                    and self.asset(item, member).lower() in ngs):
-                functions = await self.get_user_operation_func(f'ng_{conf}_operation', user_id=member.id)
+
+            try:
+                asset = self.asset(item, member)
+            except Exception as e:
+                debug(f'Asset retrieval error: {item} | {e!r}')
+                self.print_exception(e)
+                continue
+
+            debug(f'Member asset: {asset!r}')
+
+            if asset is None:
+                debug(f'Skipped {item}: asset is None')
+                continue
+
+            is_target = self.is_for(target_key, user_type)
+            debug(f'User type: {user_type}')
+            debug(f'Is target type: {is_target}')
+
+            if not is_target:
+                debug(f'Skipped {item}: user type is not targeted')
+                continue
+
+            if item == 'AthenaCharacter':
+                try:
+                    current_item = self.searcher.get_item(asset)
+                    debug(f'Searcher result: {current_item!r}')
+
+                    if not isinstance(current_item, dict):
+                        debug(
+                            'Could not resolve current outfit '
+                            f'from asset: {asset!r}'
+                        )
+                        continue
+
+                    current_id = current_item.get('id')
+
+                    debug(f'Current outfit name: {current_item.get("name")!r}')
+                    debug(f'Current outfit ID: {current_id!r}')
+
+                    if not current_id:
+                        debug('Current outfit ID is empty')
+                        continue
+
+                    current_id = current_id.casefold()
+
+                    ng_ids = []
+
+                    for cosmetic in configured_items:
+                        cosmetic_id = self.bot.get_config_item_id(cosmetic)
+
+                        debug(
+                            f'NG outfit config: {cosmetic!r} | '
+                            f'Parsed ID: {cosmetic_id!r}'
+                        )
+
+                        if cosmetic_id:
+                            ng_ids.append(cosmetic_id.casefold())
+
+                    debug(f'Current outfit ID normalized: {current_id}')
+                    debug(f'NG outfit IDs: {ng_ids}')
+
+                    matched = current_id in ng_ids
+                    debug(f'Outfit match result: {matched}')
+
+                except Exception as e:
+                    debug(f'Outfit comparison error: {e!r}')
+                    self.print_exception(e)
+                    continue
+
+            else:
+                ngs = [
+                    ng.lower()
+                    for ng in [
+                        (
+                            self.bot.get_config_item_path(cosmetic)
+                            or cosmetic
+                        )
+                        for cosmetic in configured_items
+                    ]
+                    if ng is not None
+                ]
+
+                debug(f'NG paths: {ngs}')
+
+                matched = asset.lower() in ngs
+                debug(f'{item} match result: {matched}')
+
+            if not matched:
+                debug(f'NO MATCH: {item}')
+                continue
+
+            debug(f'NG MATCHED: {item}')
+
+            try:
+                functions = await self.get_user_operation_func(
+                    operation_key,
+                    user_id=member.id
+                )
+
+                debug(f'Operations: {functions!r}')
+
                 for func in functions:
                     try:
+                        debug(f'Executing operation: {func}')
+
                         if asyncio.iscoroutinefunction(func):
                             await func()
                         else:
                             func()
+
                     except Exception as e:
                         self.print_exception(e)
 
-                if self.config['fortnite'][f'ng_{conf}_reply']:
+                if self.config['fortnite'][reply_key]:
                     var = self.variables
                     var.update({
                         'member': member,
                         'member_display_name': member.display_name,
                         'member_id': member.id
                     })
+
                     text = self.eval_format(
-                        self.config['fortnite'][f'ng_{conf}_reply'],
+                        self.config['fortnite'][reply_key],
                         var
                     )
+
                     if self.party.get_member(member.id) is not None:
                         await self.party.send(text)
                     else:
                         friend = self.get_friend(member.id)
                         if friend is not None:
                             await friend.send(text)
+
+            except Exception as e:
+                debug(f'NG operation error: {e!r}')
+                self.print_exception(e)
+
 
     async def ng_word_check(self, message: Union[rebootpy.FriendMessage, rebootpy.PartyMessage]) -> bool:
         if message.author.id == self.user.id:
