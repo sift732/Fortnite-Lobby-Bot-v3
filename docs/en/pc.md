@@ -37,7 +37,7 @@ Click `Finish`
 ![Installer](https://user-images.githubusercontent.com/53356872/104095506-86a15400-52da-11eb-8545-8a089c29a714.png)  
 
 ### Boot Fortnite-LobbyBot-v2
-Open [Fortnite-LobbyBot-v2 repository](https://github.com/gomashio1596/Fortnite-LobbyBot-v2 "github.com") and press `Code` button, then press `Download Zip`  
+Open [Fortnite-LobbyBot-v2 repository](https://github.com/sift732/Fortnite-Lobby-Bot-v3 "github.com") and press `Code` button, then press `Download Zip`  
 After downloading, unzip file (I won't explain how to unzip)  
 After unzipping, place files inside zip to somewhere  
 RUN INSTALL file inside folder (This won't need to do except first time and update)  
