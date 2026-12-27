@@ -2673,10 +2673,10 @@ class Client(rebootpy.Client):
 
             else:
                 ngs = [
-                    ng.lower()
+                    ng.casefold()
                     for ng in [
                         (
-                            self.bot.get_config_item_path(cosmetic)
+                            self.bot.get_config_item_id(cosmetic)
                             or cosmetic
                         )
                         for cosmetic in configured_items
@@ -2686,7 +2686,7 @@ class Client(rebootpy.Client):
 
                 if self.bot.config['loglevel'] == 'debug':
                     self.send(
-                        f'[NG DEBUG] {f'NG paths: {ngs}'}',
+                        f'[NG DEBUG] {f'NG IDs: {ngs}'}',
                         color=yellow,
                         add_p=self.time_party,
                         add_d=[self.discord_party, self.debug_message]
@@ -2877,6 +2877,9 @@ class Client(rebootpy.Client):
             self.party.update_hide_users(self.party_hides[self.party.id])
 
             await self.ng_check(member)
+            await asyncio.sleep(1)
+            if self.party.get_member(member.id) is not None:
+                await self.ng_check(member)
 
             if self.is_blacklist(member.id):
                 functions = await self.get_blacklist_operation(user_id=member.id)
@@ -3383,6 +3386,9 @@ class Client(rebootpy.Client):
         self.party.update_hide_users(self.party_hides[self.party.id])
 
         await self.ng_check(member)
+        await asyncio.sleep(1)
+        if self.party.get_member(member.id) is not None:
+            await self.ng_check(member)
 
         if self.party.me.leader and member.id == self.user.id:
             self.loop.create_task(self.init_party())
