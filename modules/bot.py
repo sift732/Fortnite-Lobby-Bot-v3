@@ -2088,7 +2088,7 @@ class Bot:
 
         self.print_exception(e)
         self.send(
-            self.l('login_failed', client.config.get('id', str(client.num))),
+            self.l('login_failed', client.config.get('display_name', str(client.num))),
             add_p=self.time,
             file=sys.stderr
         )
